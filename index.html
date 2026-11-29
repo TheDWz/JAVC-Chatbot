@@ -127,7 +127,7 @@
   .modelbtn, .composer, #toast { background: var(--glass); border: 1px solid var(--glass-line); box-shadow: var(--glass-shadow); }
   .composer, #toast { -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); } /* the pills sit on the header's blur already */
   .att, .rich-exp { background: var(--glass-strong); border: 1px solid var(--glass-line); }
-  #modelpop, #morepop, .selpop, dialog { background: var(--glass-strong); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+  #modelpop, #morepop, .selpop, #cmdpop, dialog { background: var(--glass-strong); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
     border: 1px solid var(--glass-line); box-shadow: var(--glass-shadow); }
   .pill { position: relative; display: flex; align-items: center; min-width: 0; }
   .modelbtn { border-radius: 999px; padding: 6px 34px 6px 14px; max-width: 300px; min-width: 0; font-size: 13.5px;
@@ -335,6 +335,11 @@
   #drop { opacity: 0; scale: .98; transition: opacity var(--t-mid) var(--ease), scale var(--t-mid) var(--spring), display var(--t-mid) allow-discrete; }
   #drop.on { display: grid; opacity: 1; scale: 1; }
   @starting-style { #drop.on { opacity: 0; scale: .98; } }
+  /* The / menu: the commands that fit what's typed, just above the composer */
+  #cmdpop { position: absolute; left: 20px; right: 20px; bottom: calc(100% - 2px); z-index: 20; max-width: 760px; margin: 0 auto; padding: 6px; border-radius: 16px; color: var(--text); }
+  #cmdpop .mopt { flex-direction: column; align-items: flex-start; gap: 1px; }
+  #cmdpop code { font: 12.5px/1.4 "JetBrains Mono", "Fira Code", ui-monospace, monospace; }
+  #cmdpop small { font-size: 12px; color: var(--muted); }
   .hint { max-width: 760px; margin: 7px auto 0; text-align: center; font-size: 12px; color: var(--faint); }
 
   /* Settings dialog */
@@ -496,6 +501,7 @@
     .empty { padding: 24px 0; }
     .empty h1 { font-size: 22px; }
     footer { padding: 4px 10px 10px; }
+    #cmdpop { left: 10px; right: 10px; }
     #errtoast { top: calc(104px + env(safe-area-inset-top)); }
   }
 </style>
@@ -547,6 +553,7 @@
 <main id="log"></main>
 
 <footer>
+  <div id="cmdpop" aria-label="Commands" hidden></div>
   <div class="attachments" id="attachments"></div>
   <div class="composer">
     <button class="icon-btn" id="attach" title="Attach files" aria-label="Attach files"><svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
@@ -555,7 +562,7 @@
     <textarea id="input" rows="1" placeholder="Message" aria-label="Message"></textarea>
     <button class="send" id="send" title="Send" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
   </div>
-  <div class="hint">Enter to send · Shift+Enter for newline</div>
+  <div class="hint">Enter to send · Shift+Enter for newline · / for commands</div>
 </footer>
 </div>
 </div>
@@ -653,7 +660,7 @@
         </div>
         <p id="filenote" class="sub" hidden>The current model turned file creation down earlier, so it isn't offered. <button type="button" class="linkish" id="filetools">Offer it again</button></p>
         <p id="fileerr" class="perr" role="alert" hidden></p>
-        <h3>MCP servers</h3>
+        <h3 id="mcphead">MCP servers</h3>
         <p class="sub">Gives the model tools from <a href="https://modelcontextprotocol.io" target="_blank" rel="noreferrer">MCP</a> servers, such as the ones for Blender, Godot or Unity. Paste the same <code>mcpServers</code> JSON you would give Claude. The editor's own plugin or addon still has to be installed in the editor.</p>
         <label class="opt"><input type="checkbox" class="sw" id="mcpon"><span>Let models use MCP tools<small>Needs a model that supports tools. You're asked before every tool call, unless you turn that off in Advanced.</small></span></label>
         <label class="field">Servers (JSON)

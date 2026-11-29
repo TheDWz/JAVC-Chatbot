@@ -349,5 +349,107 @@
     return ids.filter((id) => terms.every((t) => id.toLowerCase().includes(t)));
   }
 
-  return { previewKind, csvRows, pdfPages, systemPrompt, requestMessages, summaryOf, contextTokens, summaryCut, summaryDue, summaryRequest, buildContent, editUser, addVersion, showVersion, matchModels, replyStats, chatStats, splitRich, renderHint, RENDER_KEYS, THEMES, cleanTheme, themeColors, richDoc, richFiles, safeColor, RICH_MAX, fmtSize, fitSize, DEFAULT_CTX };
+  /**
+   * Splits a command line like a shell: '…' is literal, "…" takes \" and \\, and outside quotes a backslash escapes a space or
+   * quote but is otherwise kept (C:\tools\srv.exe). Curly quotes count as straight ones (phone keyboards type them).
+   */
+  function words(text) {
+    text = text.replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
+    const out = []; let cur = null, q = null;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q === "'") { if (c === "'") q = null; else cur += c; continue; }
+      if (q === '"') { if (c === '"') q = null; else cur += c === '\\' && /["\\]/.test(text[i + 1] ?? '') ? text[++i] : c; continue; }
+      if (/\s/.test(c)) { if (cur !== null) out.push(cur); cur = null; continue; }
+      cur ??= '';
+      if (c === "'" || c === '"') q = c; else cur += c === '\\' && /[\s'"]/.test(text[i + 1] ?? '') ? text[++i] : c;
+    }
+    if (q) throw new Error(`A ${q === '"' ? 'double' : 'single'} quote isn't closed`);
+    if (cur !== null) out.push(cur);
+    return out;
+  }
+
+  /** The chat box's commands, for the / menu: `stem` is what picking one fills in. */
+  const MCP_COMMANDS = [
+    { stem: '/mcp add ', syntax: '/mcp add <name> <command> [args…]', about: 'Add a local server' },
+    { stem: '/mcp add --transport http ', syntax: '/mcp add --transport http <name> <url>', about: 'Add a remote server' },
+    { stem: '/mcp add-json ', syntax: "/mcp add-json <name> '<json>'", about: 'Add a server from JSON' },
+    { stem: '/mcp remove ', syntax: '/mcp remove <name>', about: 'Remove a server' },
+    { stem: '/mcp list', syntax: '/mcp list', about: 'Show your servers' },
+  ];
+
+  /**
+   * Reads a /mcp command in Claude Code's `claude mcp …` syntax: {cmd: 'list'}, {cmd: 'add', name, entry} or {cmd: 'remove', name};
+   * null for text that isn't one. `entry` is a raw config entry, checked when it's saved (mcp.js cleanEntry). Throws a message for the user.
+   */
+  function mcpCommand(text) {
+    if (!/^\/mcp(\s|$)/.test(text)) return null;
+    const [, sub = 'list', ...rest] = words(text);
+    const named = (n, usage) => { // the positional words, skipping --scope (the app has one server list)
+      const pos = [];
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === '-s' || rest[i] === '--scope') i++;
+        else if (rest[i].startsWith('--scope=')) continue;
+        else if (/^-./.test(rest[i])) throw new Error(`Unknown option ${rest[i]}`);
+        else pos.push(rest[i]);
+      }
+      if (pos.length !== n) throw new Error('Usage: ' + usage);
+      return pos;
+    };
+    if (sub === 'list') { if (rest.length) throw new Error('Usage: /mcp list'); return { cmd: 'list' }; }
+    if (sub === 'remove') return { cmd: 'remove', name: named(1, '/mcp remove <name>')[0] };
+    if (sub === 'add-json') {
+      const [name, json] = named(2, "/mcp add-json <name> '<json>'");
+      try { return { cmd: 'add', name, entry: JSON.parse(json) }; } catch (e) { throw new Error(`That isn't valid JSON: ${e.message}`, { cause: e }); }
+    }
+    if (sub !== 'add') throw new Error('Commands: ' + MCP_COMMANDS.map((c) => c.syntax).join(' · '));
+    const isUrl = (s) => /^https?:\/\//i.test(s || ''), env = {}, headers = {}, pos = [];
+    let transport, i = 0;
+    for (; i < rest.length; i++) {
+      if (pos.length === 2 && (transport ?? (isUrl(pos[1]) ? 'http' : 'stdio')) === 'stdio') break; // after a local server's command come its args, untouched
+      const w = rest[i];
+      if (w === '--') { i++; break; }
+      const eq = w.startsWith('--') ? w.indexOf('=') : -1, flag = eq > 0 ? w.slice(0, eq) : w;
+      const val = () => { if (eq > 0) return w.slice(eq + 1); if (i + 1 >= rest.length) throw new Error(`${flag} needs a value`); return rest[++i]; };
+      const pair = (sep, what) => { const v = val(), k = v.indexOf(sep); if (k < 1) throw new Error(`${flag} takes ${what}, not "${v}"`); return [v.slice(0, k).trim(), v.slice(k + 1).trim()]; };
+      if (flag === '-t' || flag === '--transport') transport = val();
+      else if (flag === '-e' || flag === '--env') { const [k, v] = pair('=', 'KEY=value'); env[k] = v; }
+      else if (flag === '-H' || flag === '--header') { const [k, v] = pair(':', '"Name: value"'); headers[k] = v; }
+      else if (flag === '-s' || flag === '--scope') val();
+      else if (/^-./.test(w)) throw new Error(`Unknown option ${w}`);
+      else pos.push(w);
+    }
+    const [name, target, ...args] = [...pos, ...rest.slice(i)];
+    if (!name || !target) throw new Error('Usage: /mcp add [options] <name> <command or url> [args…]');
+    const type = transport ?? (isUrl(target) ? 'http' : 'stdio');
+    if (type === 'stdio') {
+      if (Object.keys(headers).length) throw new Error('--header is for remote servers; a local server takes -e KEY=value');
+      return { cmd: 'add', name, entry: { command: target, args, env } };
+    }
+    if (args.length) throw new Error(`A remote server takes one URL, so "${args[0]}" is extra`);
+    if (Object.keys(env).length) throw new Error('-e is for local servers; a remote server takes --header "Name: value"');
+    return { cmd: 'add', name, entry: { type, url: target, headers } };
+  }
+
+  /**
+   * Applies an add or remove from mcpCommand to the saved config text (any shape mcp.js parseConfig takes; a single bare
+   * entry is named `names[0]`, as the store named it) and returns the new text, '' when no server is left.
+   */
+  function mcpEdit(text, c, names = []) {
+    /** @type {any} */ let j = {};
+    if (String(text ?? '').trim()) { try { j = JSON.parse(text); } catch { j = null; } }
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error("Your saved servers aren't valid JSON. Fix them in Settings → Tools first");
+    let map = 'mcpServers' in j ? { ...j.mcpServers } : typeof j.command === 'string' || typeof j.url === 'string' ? { [names[0] || 'server']: j } : { ...j };
+    const has = Object.hasOwn(map, c.name);
+    if (c.cmd === 'add') {
+      if (has) throw new Error(`Server "${c.name}" already exists. Remove it first with /mcp remove ${c.name}`);
+      map = { ...map, [c.name]: c.entry }; // a computed key stays an own key, even "__proto__"
+    } else {
+      if (!has) throw new Error(`There's no server named "${c.name}"`);
+      delete map[c.name];
+    }
+    return Object.keys(map).length ? JSON.stringify({ mcpServers: map }, null, 2) : '';
+  }
+
+  return { words, mcpCommand, mcpEdit, MCP_COMMANDS, previewKind, csvRows, pdfPages, systemPrompt, requestMessages, summaryOf, contextTokens, summaryCut, summaryDue, summaryRequest, buildContent, editUser, addVersion, showVersion, matchModels, replyStats, chatStats, splitRich, renderHint, RENDER_KEYS, THEMES, cleanTheme, themeColors, richDoc, richFiles, safeColor, RICH_MAX, fmtSize, fitSize, DEFAULT_CTX };
 });

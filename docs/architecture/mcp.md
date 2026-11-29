@@ -12,6 +12,13 @@ The user pastes Claude-style JSON into Settings → Tools. `parseConfig(text)` a
 
 Legacy SSE entries are rejected with a hint. `store.saveMcp` validates the text with `parseConfig` first, so a bad paste saves nothing. The config is stored encrypted like a key (see [storage.md](storage.md)).
 
+**Commands in the chat box.** A message starting with `/mcp` runs a command instead of being sent, in Claude Code's `claude mcp …` syntax, so a README's line works with `claude ` swapped for `/`. `Lib.mcpCommand` (`lib.js`) splits it shell-style (`Lib.words`) and reads:
+
+- `/mcp add [options] <name> <command> [args…]` and `/mcp add [options] <name> <url>`. Options: `-t/--transport` (without it, a URL means `http`, anything else `stdio`), `-e/--env KEY=value` (local), `-H/--header "Name: value"` (remote), and `-s/--scope`, which is ignored (there is one server list). `--` ends the options; after a local server's command, every word is its args, so `npx -y pkg` needs no `--`. A remote server's options can also follow its URL.
+- `/mcp add-json <name> '<json>'`, `/mcp remove <name>`, and `/mcp` or `/mcp list`, which opens Settings → Tools at its MCP section.
+
+`Lib.mcpEdit` adds or removes the entry in the saved text (any shape `parseConfig` takes; a single bare entry keeps the name the store gave it) and writes `{"mcpServers": …}`. An existing name is refused, as in Claude Code. The page (`renderer.js` `runCommand`) then saves it through the same `saveMcp` as the Save button, so `cleanEntry` checks the entry and adding turns MCP on. The command's text never joins the chat or reaches the model (headers often hold tokens). A result is a toast; an error shows in the error toast and the command stays in the box. Typing `/` opens `#cmdpop`, the commands that fit what's typed (`Lib.MCP_COMMANDS`): arrows move, Tab or a tap fills one in, Enter fills one in while what's typed is part of it, Escape closes it.
+
 ## Connections
 
 - **JSON-RPC:** `rpc(send)` handles request ids, timeouts, cancellation notifications, and answers `ping`; other server requests get "method not found".

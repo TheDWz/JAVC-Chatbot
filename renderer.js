@@ -951,6 +951,8 @@ async function generate(base) {
 
 async function send() {
   const text = $('input').value.trim();
+  let cmd; try { cmd = Lib.mcpCommand(text); } catch (e) { return showError(e.message); }
+  if (cmd) return runCommand(cmd, text);
   if ((!text && !pending.length) || busy || !ready()) return;
   const atts = pending; pending = []; renderChips();
   $('input').value = ''; fitBox($('input'));
@@ -970,6 +972,38 @@ async function send() {
     if (chat.messages.length) persist(); // keeps a summary made before the reply failed, and the tokens it used
   }
 }
+
+/** Runs a /mcp command (Lib.mcpCommand) through the same save as Settings → Tools. Its text never joins the chat (headers hold tokens); a failed one stays in the box to fix. */
+async function runCommand(c, text) {
+  const done = () => { if ($('input').value.trim() === text) { $('input').value = ''; fitBox($('input')); renderCmdMenu(); } };
+  if (c.cmd === 'list') { done(); openPrefs('tools'); return $('mcphead').scrollIntoView({ block: 'start' }); }
+  const auto = state.mcp.autoApprove;
+  try {
+    const config = Lib.mcpEdit(await window.api.getMcpConfig(), c, state.mcp.servers);
+    applyState(await window.api.saveMcp({ config, ...(c.cmd === 'add' && { enabled: true }) })); // adding a server turns MCP on, as saving does
+  } catch (e) { return showError(cleanErr(e)); }
+  done();
+  toast(c.cmd === 'remove' ? `Removed server ${c.name}` : auto && !state.mcp.autoApprove ? `Added server ${c.name}. Auto-approve is off until you turn it on again` : `Added server ${c.name}`);
+}
+
+// ---- The / menu: the commands (Lib.MCP_COMMANDS) that fit what's typed. Tab, a tap, or Enter on a partial command fills one in. ----
+let cmdHi = 0;
+const cmdMatches = () => { const t = $('input').value; return t.startsWith('/') && !t.includes('\n') ? Lib.MCP_COMMANDS.filter((c) => c.stem.startsWith(t) || t.startsWith(c.stem)) : []; };
+function renderCmdMenu() {
+  const list = document.activeElement === $('input') ? cmdMatches() : [], pop = $('cmdpop');
+  pop.hidden = !list.length; cmdHi = Math.min(cmdHi, Math.max(0, list.length - 1));
+  pop.replaceChildren(...list.map((c, i) => {
+    const b = el('button', 'mopt' + (i === cmdHi ? ' hi' : '')); b.type = 'button'; b.tabIndex = -1;
+    b.append(el('code', null, c.syntax), el('small', null, c.about));
+    b.onpointerdown = (e) => e.preventDefault(); // keeps the focus (and the keyboard) in the message box
+    b.onclick = () => { if (c.stem.startsWith($('input').value)) fillCmd(c); }; // past the stem, a row is only a reminder
+    return b;
+  }));
+}
+function fillCmd(c) { $('input').value = c.stem; fitBox($('input')); $('input').focus(); cmdHi = 0; renderCmdMenu(); }
+$('input').addEventListener('input', () => { cmdHi = 0; renderCmdMenu(); });
+$('input').addEventListener('focus', renderCmdMenu);
+$('input').addEventListener('blur', renderCmdMenu);
 
 // A user message gets a new reply; a reply gets a new version. Everything after is dropped, unless the new reply fails or
 // is cut short (by Stop or a broken connection): then the old messages come back, where the user was reading them.
@@ -1234,7 +1268,14 @@ addEventListener('dragenter', (e) => { if (hasFiles(e)) { dragDepth++; $('drop')
 addEventListener('dragleave', (e) => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; $('drop').classList.remove('on'); } });
 addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
 addEventListener('drop', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth = 0; $('drop').classList.remove('on'); attach([...e.dataTransfer.files]); });
-$('input').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); } };
+$('input').onkeydown = (e) => {
+  // While what's typed is part of a command, the menu takes the keys; past it, the rows are only reminders
+  const t = $('input').value, list = $('cmdpop').hidden ? [] : cmdMatches(), c = list.some((x) => x.stem.startsWith(t)) ? list[cmdHi] : undefined;
+  if (c && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); cmdHi = (cmdHi + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length; return renderCmdMenu(); }
+  if (list.length && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); $('cmdpop').hidden = true; return; }
+  if (c && !e.shiftKey && (e.key === 'Tab' || e.key === 'Enter') && c.stem.startsWith(t) && c.stem !== t) { e.preventDefault(); return fillCmd(c); }
+  if (e.key === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); }
+};
 
 // ---- Settings dialog: Appearance / Profiles / Search / Tools / Replies / Summaries ----
 const PANES = ['appearance', 'profiles', 'search', 'tools', 'replies', 'summaries', 'chats', 'advanced'];

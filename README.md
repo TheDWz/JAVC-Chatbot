@@ -87,6 +87,16 @@ Settings → Tools takes the same `mcpServers` JSON you would give Claude, and o
 { "mcpServers": { "blender": { "command": "uvx", "args": ["blender-mcp"] } } }
 ```
 
+Or type a command in the chat box, in the same syntax as Claude Code's `claude mcp add` (a server's README line works with `claude ` swapped for `/`). Typing `/` shows the commands:
+
+```
+/mcp add blender uvx blender-mcp
+/mcp add --transport http notion https://mcp.notion.com/mcp --header "Authorization: Bearer …"
+/mcp add-json godot '{"command": "npx", "args": ["-y", "@npgamedev/godot-mcp-server"]}'
+/mcp remove blender
+/mcp list
+```
+
 - **Approval.** Every tool call shows a dialog first: **Deny**, **Allow once** or **Always allow**. <kbd>Esc</kbd> or the back button denies. "Always allow" is remembered per server and tool, and forgotten if that server's entry changes. A file the model attaches by path or URL is asked every time, without "Always allow". Settings → Advanced can approve everything automatically, after you type "I accept the risk." This is not recommended.
 - **Local servers run on the desktop.** Servers with a `command` run as child processes of the desktop app. `npx` and `uvx` are found through your login shell's `PATH`, so nvm and `~/.local/bin` installs work even when the app is started from the desktop menu.
 - **Remote servers** use Streamable HTTP: `{"mcpServers": {"name": {"type": "http", "url": "https://…/mcp", "headers": {"Authorization": "Bearer …"}}}}`. They work on the desktop and on Android. `headers` is optional. A server that needs a browser sign-in (OAuth) shows a **Sign in** button in Settings → Tools; the app registers itself with that server and keeps the sign-in encrypted.
