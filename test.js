@@ -2463,3 +2463,57 @@ test('previews: the kind each file gets, CSV rows, and PDF pages drawn with pdf-
   const one = await Lib.pdfPages(PDFParse, new Uint8Array(bytesOf(pdf)), 1);
   assert.deepStrictEqual([one.pages.length, one.total], [1, all.total]);
 });
+
+test('/mcp commands: shell-style words, Claude Code add/remove syntax, phone smart punctuation', () => {
+  assert.deepStrictEqual(Lib.words(`a  'b c' "d \\"e\\" \\\\" f\\ g '' x"y"z`), ['a', 'b c', 'd "e" \\', 'f g', '', 'xyz']);
+  assert.throws(() => Lib.words('a "b'), /double quote isn't closed/);
+  assert.deepStrictEqual(Lib.words('x C:\\tools\\s.exe \\"q'), ['x', 'C:\\tools\\s.exe', '"q']); // Windows paths keep their backslashes
+  assert.deepStrictEqual(Lib.words('-H “A: b c” ‘d e’'), ['-H', 'A: b c', 'd e']);
+  const c = Lib.mcpCommand;
+  assert.strictEqual(c('/mcpx'), null); assert.strictEqual(c('hello /mcp add'), null); assert.strictEqual(c('/r/foo'), null);
+  assert.deepStrictEqual([c('/mcp'), c('/mcp list')], [{ cmd: 'list' }, { cmd: 'list' }]);
+  const local = (command, args, env = {}) => ({ cmd: 'add', name: 'x', entry: { command, args, env } });
+  assert.deepStrictEqual(c('/mcp add x uvx blender-mcp'), local('uvx', ['blender-mcp']));
+  assert.deepStrictEqual(c('/mcp add x npx -y @a/pkg --flag'), local('npx', ['-y', '@a/pkg', '--flag'])); // a command's args are its own
+  assert.deepStrictEqual(c('/mcp add -s user -e K=v=1 --env=B=2 x -- npx -y pkg'), local('npx', ['-y', 'pkg'], { K: 'v=1', B: '2' }));
+  assert.deepStrictEqual(c('/mcp add --transport stdio x -- https://not.a/url'), local('https://not.a/url', []));
+  const remote = (headers = {}) => ({ cmd: 'add', name: 'n', entry: { type: 'http', url: 'https://mcp.example.com/mcp', headers } });
+  assert.deepStrictEqual(c('/mcp add n https://mcp.example.com/mcp'), remote()); // a URL is a remote server without --transport
+  assert.deepStrictEqual(c('/mcp add --transport http n https://mcp.example.com/mcp --header "Authorization: Bearer a b" -H X-K:1'), remote({ Authorization: 'Bearer a b', 'X-K': '1' }));
+  assert.strictEqual(c('/mcp add -t sse n https://mcp.example.com/sse').entry.type, 'sse'); // refused with a hint when saved (cleanEntry)
+  for (const [bad, msg] of /** @type {[string, RegExp][]} */ ([['/mcp add', /Usage/], ['/mcp add x', /Usage/], ['/mcp add --bogus x y', /Unknown option --bogus/], ['/mcp add -e nope x y', /KEY=value/],
+    ['/mcp add x -t', /needs a value/], ['/mcp add -H "A: b" x cmd', /for remote servers/], ['/mcp add -e A=b n https://h/mcp', /for local servers/],
+    ['/mcp add n https://h/mcp extra', /"extra" is extra/], ['/mcp get x', /Commands: .*\/mcp remove/], ['/mcp list x', /Usage/], ['/mcp remove', /Usage/], ['/mcp add-json x {', /valid JSON/]])) {
+    assert.throws(() => c(bad), msg, bad);
+  }
+  assert.deepStrictEqual(c('/mcp remove godot -s user'), { cmd: 'remove', name: 'godot' });
+  assert.deepStrictEqual(c(`/mcp add-json g '{"command":"npx","args":["-y","g"]}'`), { cmd: 'add', name: 'g', entry: { command: 'npx', args: ['-y', 'g'] } });
+
+  assert.deepStrictEqual(Lib.words(`x '“a” it’s' "b ‘c’"`), ['x', '“a” it’s', 'b ‘c’']); // curly quotes inside straight ones are text
+  assert.deepStrictEqual(c('/mcp add —transport http n https://mcp.example.com/mcp'), remote()); // a phone's em dash for --
+  assert.deepStrictEqual(c('/mcp add x — npx -y pkg'), local('npx', ['-y', 'pkg']));
+  assert.deepStrictEqual(c(`/mcp add-json g ‘{“command”:“npx”}’`), { cmd: 'add', name: 'g', entry: { command: 'npx' } });
+  assert.deepStrictEqual(c('/mcp remove -- -x'), { cmd: 'remove', name: '-x' });
+});
+
+test('mcp settings: add and remove one server (the /mcp commands) keep the others, their "Always allow" and sign-ins', async () => {
+  const { store } = tmpStore(), names = async () => Object.keys(await store.mcpServers());
+  const blender = { command: 'uvx', args: ['blender-mcp'], env: {} }, remote = { type: 'http', url: 'https://x.example/mcp', headers: {} };
+  await store.saveMcp({ add: { name: 'b', entry: blender }, enabled: true });
+  await store.allowMcpTool('b', 'run'); await store.saveMcpTokens('b', { access_token: 't' });
+  await Promise.all([store.saveMcp({ add: { name: 'r', entry: remote } }), store.saveMcp({ add: { name: '__proto__', entry: remote } })]); // two at once: neither is lost
+  assert.deepStrictEqual(await names(), ['b', 'r', '__proto__']);
+  assert.deepStrictEqual((await store.get()).mcp.allow, { b: ['run'] }); assert.ok(await store.mcpTokens('b'));
+  assert.deepStrictEqual(JSON.parse(await store.mcpConfig()).mcpServers.b, { type: 'stdio', ...blender });
+  await assert.rejects(store.saveMcp({ add: { name: 'b', entry: blender } }), /"b" already exists. Remove it first with \/mcp remove b/);
+  await assert.rejects(store.saveMcp({ add: { name: 's', entry: { type: 'sse', url: 'https://x' } } }), /SSE/);
+  await assert.rejects(store.saveMcp({ remove: 'nope' }), /no server named "nope"/);
+  await assert.rejects(store.saveMcp({ add: { name: 7, entry: blender } }), /needs a name/);
+  await store.saveMcp({ remove: 'r' }); await store.saveMcp({ remove: '__proto__' });
+  assert.deepStrictEqual(await names(), ['b']); assert.deepStrictEqual((await store.get()).mcp.allow, { b: ['run'] });
+  await store.saveMcp({ config: JSON.stringify({ command: 'npx', args: ['-y', '@a/godot-mcp'] }) }); // one bare entry, named by the store
+  await store.saveMcp({ add: { name: 'r', entry: remote } });
+  assert.deepStrictEqual(await names(), ['godot-mcp', 'r']);
+  await store.saveMcp({ remove: 'godot-mcp' }); await store.saveMcp({ remove: 'r' });
+  assert.deepStrictEqual([(await store.get()).mcp.hasConfig, await store.mcpConfig()], [false, '']);
+});

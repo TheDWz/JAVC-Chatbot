@@ -112,6 +112,8 @@ module.exports = ({ io, crypto }) => {
     allowCreate: serial(async () => { const st = await read(); st.files = { ...st.files, ask: false }; return commit(st); }),
     /**
      * Saves {enabled, autoApprove, config} for MCP. `config` is checked first, so a bad paste throws and saves nothing; '' removes every server.
+     * `add: {name, entry}` or `remove: name` (the chat box's /mcp commands) edit the saved servers instead, read here so two edits can't
+     * overwrite each other; the config is then written back as `{"mcpServers": …}` with each entry in its checked form.
      * A server whose entry changed, or that is gone, loses its "Always allow" tools and its sign-in; a new or changed server
      * turns auto-approve off, since it was confirmed for the servers there were then.
      */
@@ -119,6 +121,15 @@ module.exports = ({ io, crypto }) => {
       const st = await read();
       if (typeof p.enabled === 'boolean') st.mcp.enabled = p.enabled;
       if (typeof p.autoApprove === 'boolean') st.mcp.autoApprove = p.autoApprove;
+      if (p.add || p.remove !== undefined) {
+        const now = parseConfig(await keyOf(st.mcp, 'MCP servers')), name = p.add ? p.add.name : p.remove;
+        if (typeof name !== 'string') throw new Error('A server needs a name');
+        if (p.add && Object.hasOwn(now, name)) throw new Error(`Server "${name}" already exists. Remove it first with /mcp remove ${name}`);
+        if (!p.add && !Object.hasOwn(now, name)) throw new Error(`There's no server named "${name}"`);
+        if (!p.add) delete now[name];
+        const map = p.add ? { ...now, [name]: p.add.entry } : now; // a computed key stays an own key, even "__proto__"
+        p = { ...p, config: Object.keys(map).length ? JSON.stringify({ mcpServers: map }, null, 2) : '' };
+      }
       if (typeof p.config === 'string') {
         const next = parseConfig(p.config);
         let prev = {}; try { prev = parseConfig(await keyOf(st.mcp, 'MCP servers')); } catch {} // unreadable: treat every server as new
