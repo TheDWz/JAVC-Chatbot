@@ -351,20 +351,27 @@
 
   /**
    * Splits a command line like a shell: '…' is literal, "…" takes \" and \\, and outside quotes a backslash escapes a space or
-   * quote but is otherwise kept (C:\tools\srv.exe). Curly quotes count as straight ones (phone keyboards type them).
+   * quote but is otherwise kept (C:\tools\srv.exe). Phone keyboards' smart punctuation is read as meant: a curly quote opens a
+   * quote that its curly or straight partner closes (curly ones inside straight quotes stay text), and a word starting with an
+   * em or en dash (what "--" becomes) starts with "--".
    */
   function words(text) {
-    text = text.replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
-    const out = []; let cur = null, q = null;
+    const out = [], ends = { "'": "'", '"': '"', '‘': "’'", '’': "’'", '“': '”"', '”': '”"' };
+    let cur = null, q = null;
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
-      if (q === "'") { if (c === "'") q = null; else cur += c; continue; }
-      if (q === '"') { if (c === '"') q = null; else cur += c === '\\' && /["\\]/.test(text[i + 1] ?? '') ? text[++i] : c; continue; }
+      if (q) {
+        if (q.ends.includes(c)) q = null;
+        else cur += q.dbl && c === '\\' && /["\\]/.test(text[i + 1] ?? '') ? text[++i] : c;
+        continue;
+      }
       if (/\s/.test(c)) { if (cur !== null) out.push(cur); cur = null; continue; }
+      if (cur === null && /[—–]/.test(c)) { cur = '--'; continue; }
       cur ??= '';
-      if (c === "'" || c === '"') q = c; else cur += c === '\\' && /[\s'"]/.test(text[i + 1] ?? '') ? text[++i] : c;
+      if (Object.hasOwn(ends, c)) q = { ends: ends[c], dbl: /["“”]/.test(c) };
+      else cur += c === '\\' && /[\s'"]/.test(text[i + 1] ?? '') ? text[++i] : c;
     }
-    if (q) throw new Error(`A ${q === '"' ? 'double' : 'single'} quote isn't closed`);
+    if (q) throw new Error(`A ${q.dbl ? 'double' : 'single'} quote isn't closed`);
     if (cur !== null) out.push(cur);
     return out;
   }
@@ -380,7 +387,8 @@
 
   /**
    * Reads a /mcp command in Claude Code's `claude mcp …` syntax: {cmd: 'list'}, {cmd: 'add', name, entry} or {cmd: 'remove', name};
-   * null for text that isn't one. `entry` is a raw config entry, checked when it's saved (mcp.js cleanEntry). Throws a message for the user.
+   * null for text that isn't one. `entry` is a raw config entry, checked when it's saved (mcp.js cleanEntry). Throws a message for the
+   * user, also for an unknown subcommand: a typo'd command is never sent to the model, since it may hold a token.
    */
   function mcpCommand(text) {
     if (!/^\/mcp(\s|$)/.test(text)) return null;
@@ -388,6 +396,7 @@
     const named = (n, usage) => { // the positional words, skipping --scope (the app has one server list)
       const pos = [];
       for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === '--') { pos.push(...rest.slice(i + 1)); break; }
         if (rest[i] === '-s' || rest[i] === '--scope') i++;
         else if (rest[i].startsWith('--scope=')) continue;
         else if (/^-./.test(rest[i])) throw new Error(`Unknown option ${rest[i]}`);
@@ -400,7 +409,11 @@
     if (sub === 'remove') return { cmd: 'remove', name: named(1, '/mcp remove <name>')[0] };
     if (sub === 'add-json') {
       const [name, json] = named(2, "/mcp add-json <name> '<json>'");
-      try { return { cmd: 'add', name, entry: JSON.parse(json) }; } catch (e) { throw new Error(`That isn't valid JSON: ${e.message}`, { cause: e }); }
+      let entry;
+      try { entry = JSON.parse(json); } catch (e) {
+        try { entry = JSON.parse(json.replace(/[“”]/g, '"')); } catch { throw new Error(`That isn't valid JSON: ${e.message}`, { cause: e }); } // a phone keyboard's curly quotes
+      }
+      return { cmd: 'add', name, entry };
     }
     if (sub !== 'add') throw new Error('Commands: ' + MCP_COMMANDS.map((c) => c.syntax).join(' · '));
     const isUrl = (s) => /^https?:\/\//i.test(s || ''), env = {}, headers = {}, pos = [];
@@ -431,25 +444,5 @@
     return { cmd: 'add', name, entry: { type, url: target, headers } };
   }
 
-  /**
-   * Applies an add or remove from mcpCommand to the saved config text (any shape mcp.js parseConfig takes; a single bare
-   * entry is named `names[0]`, as the store named it) and returns the new text, '' when no server is left.
-   */
-  function mcpEdit(text, c, names = []) {
-    /** @type {any} */ let j = {};
-    if (String(text ?? '').trim()) { try { j = JSON.parse(text); } catch { j = null; } }
-    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error("Your saved servers aren't valid JSON. Fix them in Settings → Tools first");
-    let map = 'mcpServers' in j ? { ...j.mcpServers } : typeof j.command === 'string' || typeof j.url === 'string' ? { [names[0] || 'server']: j } : { ...j };
-    const has = Object.hasOwn(map, c.name);
-    if (c.cmd === 'add') {
-      if (has) throw new Error(`Server "${c.name}" already exists. Remove it first with /mcp remove ${c.name}`);
-      map = { ...map, [c.name]: c.entry }; // a computed key stays an own key, even "__proto__"
-    } else {
-      if (!has) throw new Error(`There's no server named "${c.name}"`);
-      delete map[c.name];
-    }
-    return Object.keys(map).length ? JSON.stringify({ mcpServers: map }, null, 2) : '';
-  }
-
-  return { words, mcpCommand, mcpEdit, MCP_COMMANDS, previewKind, csvRows, pdfPages, systemPrompt, requestMessages, summaryOf, contextTokens, summaryCut, summaryDue, summaryRequest, buildContent, editUser, addVersion, showVersion, matchModels, replyStats, chatStats, splitRich, renderHint, RENDER_KEYS, THEMES, cleanTheme, themeColors, richDoc, richFiles, safeColor, RICH_MAX, fmtSize, fitSize, DEFAULT_CTX };
+  return { words, mcpCommand, MCP_COMMANDS, previewKind, csvRows, pdfPages, systemPrompt, requestMessages, summaryOf, contextTokens, summaryCut, summaryDue, summaryRequest, buildContent, editUser, addVersion, showVersion, matchModels, replyStats, chatStats, splitRich, renderHint, RENDER_KEYS, THEMES, cleanTheme, themeColors, richDoc, richFiles, safeColor, RICH_MAX, fmtSize, fitSize, DEFAULT_CTX };
 });

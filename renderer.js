@@ -977,11 +977,10 @@ async function send() {
 async function runCommand(c, text) {
   const done = () => { if ($('input').value.trim() === text) { $('input').value = ''; fitBox($('input')); renderCmdMenu(); } };
   if (c.cmd === 'list') { done(); openPrefs('tools'); return $('mcphead').scrollIntoView({ block: 'start' }); }
+  if (busy) return toast('Wait for the reply to finish'); // its tools would change under it
   const auto = state.mcp.autoApprove;
-  try {
-    const config = Lib.mcpEdit(await window.api.getMcpConfig(), c, state.mcp.servers);
-    applyState(await window.api.saveMcp({ config, ...(c.cmd === 'add' && { enabled: true }) })); // adding a server turns MCP on, as saving does
-  } catch (e) { return showError(cleanErr(e)); }
+  try { applyState(await window.api.saveMcp(c.cmd === 'add' ? { add: { name: c.name, entry: c.entry }, enabled: true } : { remove: c.name })); } // adding turns MCP on, as saving does; the store runs one edit at a time
+  catch (e) { return showError(cleanErr(e)); }
   done();
   toast(c.cmd === 'remove' ? `Removed server ${c.name}` : auto && !state.mcp.autoApprove ? `Added server ${c.name}. Auto-approve is off until you turn it on again` : `Added server ${c.name}`);
 }
@@ -992,8 +991,10 @@ const cmdMatches = () => { const t = $('input').value; return t.startsWith('/') 
 function renderCmdMenu() {
   const list = document.activeElement === $('input') ? cmdMatches() : [], pop = $('cmdpop');
   pop.hidden = !list.length; cmdHi = Math.min(cmdHi, Math.max(0, list.length - 1));
+  if (list.length) $('input').setAttribute('aria-activedescendant', 'cmdopt-' + cmdHi); else $('input').removeAttribute('aria-activedescendant');
   pop.replaceChildren(...list.map((c, i) => {
-    const b = el('button', 'mopt' + (i === cmdHi ? ' hi' : '')); b.type = 'button'; b.tabIndex = -1;
+    const b = el('button', 'mopt' + (i === cmdHi ? ' hi' : '')); b.type = 'button'; b.tabIndex = -1; b.id = 'cmdopt-' + i;
+    b.setAttribute('role', 'option'); b.setAttribute('aria-selected', String(i === cmdHi));
     b.append(el('code', null, c.syntax), el('small', null, c.about));
     b.onpointerdown = (e) => e.preventDefault(); // keeps the focus (and the keyboard) in the message box
     b.onclick = () => { if (c.stem.startsWith($('input').value)) fillCmd(c); }; // past the stem, a row is only a reminder
@@ -1273,7 +1274,8 @@ $('input').onkeydown = (e) => {
   const t = $('input').value, list = $('cmdpop').hidden ? [] : cmdMatches(), c = list.some((x) => x.stem.startsWith(t)) ? list[cmdHi] : undefined;
   if (c && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); cmdHi = (cmdHi + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length; return renderCmdMenu(); }
   if (list.length && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); $('cmdpop').hidden = true; return; }
-  if (c && !e.shiftKey && (e.key === 'Tab' || e.key === 'Enter') && c.stem.startsWith(t) && c.stem !== t) { e.preventDefault(); return fillCmd(c); }
+  const runs = () => { try { return !!Lib.mcpCommand(t.trim()); } catch { return false; } }; // Enter runs a whole command (/mcp) rather than filling one in
+  if (c && !e.shiftKey && (e.key === 'Tab' || (e.key === 'Enter' && !runs())) && c.stem.startsWith(t) && c.stem !== t) { e.preventDefault(); return fillCmd(c); }
   if (e.key === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); }
 };
 

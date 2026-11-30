@@ -144,7 +144,10 @@ window.api = {
   },
   copyText: (text) => Javc.copyText({ text }),
   getMcpConfig: () => store.mcpConfig(),
-  saveMcp: async (p) => { const v = await store.saveMcp(p); await mcpReady(); return v; },
+  saveMcp: async (p) => {
+    if (p.add && typeof p.add.entry?.url !== 'string') throw new Error('A local server runs a command on a computer, so only the desktop app can use it. Add a remote server (a URL) here instead.');
+    const v = await store.saveMcp(p); await mcpReady(); return v;
+  },
   mcpStatus: async () => (await mcpReady()).status(),
   reloadMcp: async () => { await (await mcpReady()).reload(); return hub.status(); },
   mcpSignIn: async (name) => { await (await mcpReady()).signIn(name, signInWays); return hub.status(); },

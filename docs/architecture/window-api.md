@@ -23,7 +23,7 @@ The page (`renderer.js`) never touches Electron, Capacitor or the file system. I
 | Files | `readAttachment(ref)`, `saveAttachment(ref, name, mime)`, `extractPdf` | `file:read`, `file:save`, `pdf:extract` |
 | Clipboard | `copyText` | `clipboard:write` |
 | Rich replies | `createSandbox(html, color, scheme, flags, files)` | `sandbox:create` |
-| MCP | `getMcpConfig`, `saveMcp`, `mcpStatus`, `reloadMcp`, `mcpSignIn`, `mcpSignOut`, `onToolApproval(fn)` | `mcp:config`, `mcp:save`, `mcp:status`, `mcp:reload`, `mcp:signin`, `mcp:signout`, `mcp:answer` (+ `mcp:approve` events) |
+| MCP | `getMcpConfig`, `saveMcp` (`{enabled, autoApprove, config}`, or `{add: {name, entry}}` / `{remove: name}` for one server), `mcpStatus`, `reloadMcp`, `mcpSignIn`, `mcpSignOut`, `onToolApproval(fn)` | `mcp:config`, `mcp:save`, `mcp:status`, `mcp:reload`, `mcp:signin`, `mcp:signout`, `mcp:answer` (+ `mcp:approve` events) |
 
 `preload.js` and `mobile/main.js` must stay identical in method names. `globals.d.ts` types `window.api` as `any`, so the type check will not catch a missing method; compare the two files by hand when adding one.
 
