@@ -45,6 +45,7 @@ try {
   log('Installing', path.basename(apk));
   await device.installApk(fs.readFileSync(apk));
   log('WebView', (await sh('dumpsys webviewupdate')).match(/Current WebView package.*\)/)?.[0] || 'unknown');
+  await sh(`pm grant ${PKG} android.permission.POST_NOTIFICATIONS`); // the first reply would ask, over the page (nothing to grant before Android 13)
   await sh('logcat -c');
   await sh(`am start -W -n ${PKG}/.MainActivity`);
   const webview = await device.webView({ pkg: PKG }, { timeout: 120_000 });

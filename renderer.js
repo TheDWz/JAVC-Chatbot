@@ -355,8 +355,10 @@ function openFile(f, url) {
   $('filesaveerr').hidden = true;
   showPreview(f);
   $('filesave').onclick = async () => {
+    $('filesave').disabled = true; // one save screen at a time
     try { if ((await window.api.saveAttachment(f.ref, f.name, f.mime)).saved) { d.close(); toast('Saved'); } }
     catch (e) { $('filesaveerr').textContent = 'Could not save: ' + cleanErr(e); $('filesaveerr').hidden = false; }
+    finally { $('filesave').disabled = false; }
   };
   d.showModal(); $('filesave').focus();
 }

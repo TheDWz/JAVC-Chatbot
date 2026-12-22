@@ -40,6 +40,12 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>JAVC Chatbot connects to AI servers on your network, such as Ollama or LM Studio, when you add one as a profile.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>JAVC Chatbot uses the camera when you take a photo or video to attach to a message.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>JAVC Chatbot uses the microphone when you record a video to attach to a message.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>JAVC Chatbot adds a picture to your photos when you choose to save it there.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>

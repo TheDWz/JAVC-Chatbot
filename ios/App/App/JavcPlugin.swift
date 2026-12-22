@@ -15,6 +15,7 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "httpStart", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "httpAbort", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "keepAlive", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "fsRead", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "fsWrite", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "fsRemove", returnType: CAPPluginReturnPromise),
@@ -66,6 +67,28 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve()
     }
 
+    private var background = UIBackgroundTaskIdentifier.invalid
+
+    /// {on}: whether a reply is running. iOS then lets the app go on for a short while (about 30 seconds) after the user leaves it.
+    @objc func keepAlive(_ call: CAPPluginCall) {
+        let on = call.getBool("on", false)
+        DispatchQueue.main.async {
+            if !on {
+                self.endBackground()
+            } else if self.background == .invalid {
+                self.background = UIApplication.shared.beginBackgroundTask(withName: "reply") { [weak self] in self?.endBackground() }
+            }
+            call.resolve()
+        }
+    }
+
+    /// Ends the allowance; iOS closes an app that holds it for too long.
+    private func endBackground() {
+        guard background != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(background)
+        background = .invalid
+    }
+
     /// Sends one "http" event for request `id`: data (base64), end, or error (with a message).
     fileprivate func emit(_ id: String, _ type: String, _ value: String?) {
         var ev: [String: Any] = ["id": id, "type": type]
@@ -106,7 +129,7 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
         do {
             let f = try fileAt(call.getString("path"))
             guard isFile(f) else { return call.resolve(["exists": false]) }
-            call.resolve(["exists": true, "text": try String(contentsOf: f, encoding: .utf8)])
+            call.resolve(["exists": true, "text": String(decoding: try Data(contentsOf: f), as: UTF8.self)]) // like Android: a damaged file is the store's to judge, not a read error
         } catch { call.reject(error.localizedDescription) }
     }
 
@@ -282,9 +305,10 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
             return call.reject(error.localizedDescription)
         }
         DispatchQueue.main.async {
-            guard let vc = self.bridge?.viewController else {
+            // One at a time: a second screen wouldn't show, and the first one's answer would be lost
+            guard let vc = self.bridge?.viewController, self.saving == nil, vc.presentedViewController == nil else {
                 try? FileManager.default.removeItem(at: dir)
-                return call.reject("There's nowhere to show the save screen")
+                return call.reject("Another screen is open. Close it and try again")
             }
             let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
             let delegate = SaveFileDelegate { saved in
@@ -294,6 +318,7 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             picker.delegate = delegate
             self.saving = delegate
+            picker.presentationController?.delegate = delegate
             vc.present(picker, animated: true)
         }
     }
@@ -444,10 +469,11 @@ private final class HttpRequests: NSObject, URLSessionDataDelegate {
 }
 
 /// Reports whether the save screen saved the file or was cancelled, once.
-final class SaveFileDelegate: NSObject, UIDocumentPickerDelegate {
+final class SaveFileDelegate: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private var done: ((Bool) -> Void)?
     init(_ done: @escaping (Bool) -> Void) { self.done = done }
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finish(!urls.isEmpty) }
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(false) }
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish(false) } // swiped away
     private func finish(_ saved: Bool) { done?(saved); done = nil }
 }

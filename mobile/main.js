@@ -69,6 +69,14 @@ async function expireMade() {
 }
 setInterval(expireMade, 3600_000); // and once at the first getSettings, and when the setting changes
 
+let restTimer;
+/** Keeps the app running in the background while a reply does. Off comes 3 s late: a summary is followed by its reply, and the page still has to save the chat. */
+function keepAlive(on) {
+  clearTimeout(restTimer);
+  const tell = () => Javc.keepAlive({ on }).catch((/** @type {Error} */ e) => console.error('Could not keep the app running:', e));
+  if (on) tell(); else restTimer = setTimeout(tell, 3000);
+}
+
 window.api = {
   getSettings: async () => {
     const st = await store.get();
@@ -108,6 +116,7 @@ window.api = {
   /** Streams a reply: onDelta gets {reasoning, content} pieces as they arrive; resolves to the full reply. `opts.summary` ({profileId, model}) writes a summary instead. */
   async chat(messages, onDelta, opts) {
     const ctl = (current = new AbortController());
+    keepAlive(true);
     try {
       const sum = opts?.summary, s = await store.load(sum ? { profileId: sum.profileId } : { search: !!opts?.search });
       // Linkup goes through nativeFetch too
@@ -115,7 +124,7 @@ window.api = {
       const delta = (/** @type {object} */ d) => onDelta?.(d);
       const tools = mcp || files ? await Mcp.replyTools(hub, store, { approve: (i) => approve(i), onDelta: delta, signal: ctl.signal, readFile, mcp, maxFile: PHONE_FILE_MAX, ...(files && { make: (a) => Make.makeFile(a, loadMake) }) }) : undefined;
       return await chats.keepFiles(await api.chatStream(s.endpoint, s.key, model, messages, extra, delta, nativeFetch, ctl.signal, search, tools));
-    } finally { if (current === ctl) current = null; }
+    } finally { keepAlive(false); if (current === ctl) current = null; }
   },
   stopChat: async () => current?.abort(),
   listChats: () => chats.list(),

@@ -6,7 +6,10 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.text.TextUtils;
@@ -165,9 +168,35 @@ public class JavcPlugin extends Plugin {
         call.resolve();
     }
 
+    /** {on}: whether a reply is running, which keeps the app going in the background (ReplyService). */
+    @PluginMethod
+    public void keepAlive(PluginCall call) {
+        Intent service = new Intent(getContext(), ReplyService.class);
+        if (call.getBoolean("on", false)) {
+            try {
+                getContext().startService(service);
+                askToNotify();
+            } catch (IllegalStateException e) { // the app is already in the background, where Android doesn't allow it: the reply runs on for as long as Android lets it
+            }
+        } else {
+            getContext().stopService(service);
+        }
+        call.resolve();
+    }
+
+    /** Asks once, with the first reply, whether the "Reply in progress" notification may show. Replies run on without it too. */
+    private void askToNotify() {
+        String permission = "android.permission.POST_NOTIFICATIONS";
+        SharedPreferences asked = getContext().getSharedPreferences("javc", Context.MODE_PRIVATE);
+        if (Build.VERSION.SDK_INT < 33 || asked.getBoolean(permission, false) || getContext().checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return;
+        asked.edit().putBoolean(permission, true).apply();
+        onMain(() -> getActivity().requestPermissions(new String[] { permission }, 0));
+    }
+
     /** The page is gone, and nothing can use the answers: stop every request. */
     @Override
     protected void handleOnDestroy() {
+        getContext().stopService(new Intent(getContext(), ReplyService.class));
         synchronized (active) {
             stopped.addAll(active);
         }
