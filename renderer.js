@@ -43,6 +43,22 @@ document.addEventListener('input', (e) => { if (e.target instanceof HTMLTextArea
 
 const newChat = () => ({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), title: '', created: Date.now(), updated: Date.now(), personaId: state.personaId, messages: [] });
 let state = { profiles: [], activeId: '', templates: [], effort: '', personas: [], personaId: 'default', render: { markdown: true, html: true, css: true, js: true }, theme: { id: 'indigo', gradient: false }, summarizer: { profileId: '', model: '' }, contextLimit: { on: false, tokens: Lib.DEFAULT_CTX }, files: { create: true, ask: true, feedBack: true, keepDays: 0 } }, settings = {}, chat = newChat(), chatList = [], busy = false, toastTimer, errTimer;
+// Only the latest click decides which chat is open, and no reply starts while that is unsettled, so nothing lands in the wrong chat:
+// `opening` is the chat being loaded, `hold` says what else has to finish first (a delete, an import, a persona switch).
+let openSeq = 0, opening = '', hold = '';
+const cancelOpen = () => { openSeq++; opening = ''; };
+/** True, with a toast saying why, while the open chat can't take a message or an edit. */
+function waiting() {
+  const why = busy ? 'Wait for the reply to finish' : hold || (opening && 'Wait for the chat to open');
+  if (why) toast(why);
+  return !!why;
+}
+/** Runs `fn` with `hold` set to `why`. One at a time: a second is refused, with a toast, and gives undefined. */
+async function exclusive(why, fn) {
+  if (hold) return toast(hold);
+  hold = why;
+  try { return await fn(); } finally { hold = ''; }
+}
 
 /** Shows a pop-up above everything: showing a popover puts it on top of any open dialog, so it's shown anew each time. */
 const raise = (t) => { t.hidePopover(); t.showPopover(); void t.offsetWidth; t.classList.add('show'); }; // reading the width starts the entrance from its hidden look
@@ -252,7 +268,13 @@ async function imageUrl(f) {
 /** How many bytes a base64 data URL holds. */
 const dataUrlBytes = (u) => Math.round((u.length - u.indexOf(',') - 1) * 3 / 4);
 
-async function attach(files) {
+let attaching = 0, attachQueue = Promise.resolve();
+/** Attaches `files` after any still being read, so the limit counts those too; Send waits for them. */
+function attach(files) {
+  attaching++;
+  return (attachQueue = attachQueue.then(() => addFiles(files)).finally(() => { attaching--; }));
+}
+async function addFiles(files) {
   for (const f of files) {
     if (pending.length >= MAX_FILES) { toast(`Max ${MAX_FILES} files per message`); break; }
     try {
@@ -546,7 +568,7 @@ function versionNav(m) {
 const rerender = (top = $('scroll').scrollTop) => { renderChat(); $('scroll').scrollTop = top; };
 /** Puts `next` in place of message `m`, saves and redraws. The title follows the first message unless it was changed. */
 function setMsg(m, next) {
-  if (busy) return toast('Wait for the reply to finish');
+  if (waiting()) return;
   const i = chat.messages.indexOf(m);
   if (i < 0) return;
   if (i === 0 && m.role === 'user' && chat.title === titleOf(m.text, m.files)) chat.title = titleOf(next.text, next.files);
@@ -556,7 +578,7 @@ function setMsg(m, next) {
 
 // Edit adds a version of the message; later messages stay, and a later Regenerate uses the edited text.
 function editMsg(m, body, bubble, actions) {
-  if (busy) return toast('Wait for the reply to finish');
+  if (waiting()) return;
   const user = m.role === 'user', box = el('div', 'edit'), ta = el('textarea'), bar = el('div', 'edit-bar');
   const cancel = el('button', 'btn', 'Cancel'), save = el('button', 'btn primary', 'Save');
   cancel.type = save.type = 'button'; ta.value = user ? m.text || '' : m.content; ta.setAttribute('aria-label', 'Edit message');
@@ -566,7 +588,7 @@ function editMsg(m, body, bubble, actions) {
   cancel.onclick = close;
   ta.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
   save.onclick = () => {
-    if (busy) return toast('Wait for the reply to finish'); // the box can stay open while a new message is sent
+    if (waiting()) return; // the box can stay open while a new message is sent
     const text = ta.value.trim();
     if (!text && !(user && m.files?.length)) return toast("A message can't be empty");
     if (text === (user ? m.text || '' : m.content).trim()) return close();
@@ -955,7 +977,9 @@ async function send() {
   const text = $('input').value.trim();
   let cmd; try { cmd = Lib.mcpCommand(text); } catch (e) { return showError(e.message); }
   if (cmd) return runCommand(cmd, text);
-  if ((!text && !pending.length) || busy || !ready()) return;
+  if (busy) return;
+  if (attaching) return toast('Wait for the files to finish attaching');
+  if ((!text && !pending.length) || waiting() || !ready()) return;
   const atts = pending; pending = []; renderChips();
   $('input').value = ''; fitBox($('input'));
   const m = { role: 'user', content: Lib.buildContent(text, atts), text, files: atts.map(({ name, size, kind }) => ({ name, size, kind })) };
@@ -1011,7 +1035,7 @@ $('input').addEventListener('blur', renderCmdMenu);
 // A user message gets a new reply; a reply gets a new version. Everything after is dropped, unless the new reply fails or
 // is cut short (by Stop or a broken connection): then the old messages come back, where the user was reading them.
 async function regenerate(m) {
-  if (busy) return toast('Wait for the reply to finish');
+  if (waiting()) return;
   const i = chat.messages.indexOf(m);
   if (i < 0 || !ready()) return;
   const prev = chat.messages, prevSummary = chat.summary, top = $('scroll').scrollTop;
@@ -1057,13 +1081,29 @@ function renderChat() {
 }
 function startNew() {
   if (busy) return;
-  chat = newChat(); showEmpty(); refreshPersonaUi(); renderList(); focusInput();
+  cancelOpen(); chat = newChat(); showEmpty(); refreshPersonaUi(); renderList(); focusInput();
   if (narrow()) applyHist(false);
 }
+/** Loads chat `id` and shows it, unless another was opened meanwhile. Returns whether it's shown. */
+async function loadChat(id) {
+  cancelOpen(); opening = id;
+  const mine = openSeq;
+  try {
+    const c = await window.api.loadChat(id);
+    if (mine !== openSeq) return false;
+    chat = c; opening = '';
+  } catch (e) {
+    if (mine === openSeq) { opening = ''; showError('Could not open chat: ' + cleanErr(e)); }
+    return false;
+  }
+  renderChat(); refreshPersonaUi(); renderList();
+  return true;
+}
 async function openChat(id) {
-  if (busy || id === chat.id) return;
-  try { chat = await window.api.loadChat(id); } catch (e) { return showError('Could not open chat: ' + cleanErr(e)); }
-  renderChat(); fade($('log'), 0, 160); refreshPersonaUi(); renderList(); focusInput();
+  if (busy) return;
+  if (id === chat.id) return cancelOpen(); // back to the one on screen
+  if (!(await loadChat(id))) return;
+  fade($('log'), 0, 160); focusInput();
   if (narrow()) applyHist(false);
 }
 
@@ -1075,13 +1115,16 @@ async function confirmDelete(id, btn) {
     clearTimeout(armTimer); armTimer = setTimeout(() => { armedId = null; renderList(); }, 3000);
     return;
   }
-  armedId = null; clearTimeout(armTimer);
-  try { await window.api.deleteChat(id); } catch (e) { return showError('Could not delete chat: ' + cleanErr(e)); }
-  if (id === chat.id) { chat = newChat(); showEmpty(); refreshPersonaUi(); }
+  await exclusive('Wait for the chat to be deleted', async () => {
+    try { await window.api.deleteChat(id); } catch (e) { return showError('Could not delete chat: ' + cleanErr(e)); }
+    if (id === opening) cancelOpen();
+    if (id === chat.id) { chat = newChat(); showEmpty(); refreshPersonaUi(); }
+  });
   refreshList();
 }
 
 function renderList() {
+  armedId = null; clearTimeout(armTimer); // the redrawn row no longer says Confirm?
   const d = new Date(), today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(), day = 864e5;
   const groupOf = (t) => (t >= today ? 'Today' : t >= today - day ? 'Yesterday' : t >= today - 7 * day ? 'Previous 7 days' : 'Older');
   const nodes = []; let last = '';
@@ -1131,12 +1174,14 @@ function closeTopLayer() {
 // The persona is fixed per chat; switching the dropdown filters the list and opens a fresh chat if the open one belongs elsewhere.
 function personaChanged(st) {
   applyState(st);
-  if (personaIdOf(chat) !== state.personaId) { chat = newChat(); showEmpty(); } else if (!chat.messages.length) showEmpty();
+  if (!busy && personaIdOf(chat) !== state.personaId) { cancelOpen(); chat = newChat(); showEmpty(); } else if (!chat.messages.length) showEmpty();
   refreshPersonaUi(); renderList();
 }
 async function selectPersona(id) {
   if (busy) return;
-  try { personaChanged(await window.api.patchSettings({ personaId: id })); } catch (e) { showError(cleanErr(e)); applyState(state); }
+  if (hold) applyState(state); // refused below: put the dropdown back
+  try { await exclusive('Wait for the persona to change', async () => personaChanged(await window.api.patchSettings({ personaId: id }))); }
+  catch (e) { showError(cleanErr(e)); applyState(state); }
 }
 let editingPersona = null, psDelTimer;
 function openPersonaDialog(isNew) {
@@ -1352,6 +1397,10 @@ $('impfile').onchange = async () => {
 };
 /** Imports importText; shows a failure in `err` and returns false. */
 async function runImport(pass, err) {
+  if (busy) { toast('Wait for the reply to finish first'); return false; } // one may have started since the file was picked
+  return !!(await exclusive('Wait for the import to finish', () => importNow(pass, err)));
+}
+async function importNow(pass, err) {
   err.hidden = true;
   let r;
   try { r = await window.api.importChats(importText, pass); }
@@ -1360,9 +1409,8 @@ async function runImport(pass, err) {
   const extra = [r.updated && `${r.updated} updated`, r.kept && `${r.kept} already up to date`, r.skipped && `${r.skipped} skipped`].filter(Boolean);
   toast(`Imported ${plural(r.added + r.updated, 'chat')}${extra.length ? ` (${extra.join(', ')})` : ''}`);
   await refreshList().catch((e) => showError('Could not load chats: ' + cleanErr(e)));
-  if (r.ids.includes(chat.id) && !busy) { // the open chat was replaced: show the imported copy, so a later save can't undo it
-    try { chat = await window.api.loadChat(chat.id); renderChat(); refreshPersonaUi(); } catch (e) { showError('Could not open chat: ' + cleanErr(e)); }
-  }
+  const open = opening || chat.id;
+  if (r.ids.includes(open)) await loadChat(open); // it was replaced: show the imported copy, so a later save can't undo it
   return true;
 }
 $('impcancel').onclick = () => $('impdlg').close();

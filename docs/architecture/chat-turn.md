@@ -12,6 +12,14 @@
 5. **Stats:** `Lib.replyStats` computes time to first token and tokens per second; the result is stored on the message and added to `chat.used` (a running total that doesn't drop when later replies are cut). When the provider reports what the reply cost, it goes into the stats too and into `chat.cost`, the same kind of total in USD; summaries add to both.
 6. **`persist()`** saves the chat through `window.api.saveChat` (see [storage.md](storage.md)); the first reply also titles the chat.
 
+## Which chat is open
+
+The turn is saved to whatever `chat` holds, so `chat` never changes under a reply, and a reply never starts while `chat` is about to change:
+- While a reply runs, `setBusy` locks everything that switches chats.
+- `loadChat` is the only thing that shows a saved chat. Each call takes a new `openSeq`, so when two chats are clicked quickly only the last one shows; New chat, or a click on the chat already open, cancels a load.
+- `waiting()` stops Send, Regenerate, edits and version switches, with a toast, while a chat is loading (`opening`) or a delete, an import or a persona switch is running (`hold`, set by `exclusive`). The draft stays in the box.
+- An import that replaces the open chat loads it again before the hold ends.
+
 ## Building the request (`lib.js`)
 
 - `Lib.requestMessages(chat, persona, {render, files})` strips display-only fields (text, files, reasoning, attachments); with `files` (Settings → Tools → **Show the model its earlier files**), a reply's created files (`made` attachments) add `[You created the file "name" for this reply. What you put in it:]` and their `source` to its content, so the model can edit them; once a summary covers those replies, the last version of each file (by name) goes in the system message after the summary instead (`earlierFiles`). `contextTokens` counts that too. It builds one system message from the persona (`systemPrompt`, with `{{user}}`/`{{char}}`), the render hint (`renderHint`, which tells the model only about the formats that are switched on) and the summary if there is one. Only this chat's messages are sent.
@@ -65,7 +73,7 @@ The page calls `stopChat`, which aborts the `AbortController` for the running re
 
 ## Attachments
 
-`attach` takes up to 5 files per message. Images are scaled so the long side is at most 2048 px (`Lib.fitSize`). Text files are inlined up to 200,000 characters. PDFs go through `window.api.extractPdf` (25 MB limit); text is extracted on the device with `pdf-parse`.
+`attach` takes up to 5 files per message. It reads one batch at a time, so the limit also counts files still being read, and Send waits for them. Images are scaled so the long side is at most 2048 px (`Lib.fitSize`). Text files are inlined up to 200,000 characters. PDFs go through `window.api.extractPdf` (25 MB limit); text is extracted on the device with `pdf-parse`.
 
 Files the **model** attaches to a reply (MCP `attach_file`, see [mcp.md](mcp.md)) come back as `files` on the reply; the host saves them (`chats.keepFiles`) and `generate` puts them on the message as `attachments: [{name, mime, size, ref}]`, display-only like `reasoning` and `stats`, never sent to the model. Editing a reply keeps its attachments (they're one of the version keys, `Lib.VKEYS`); they show as chips and thumbnails (see [rich-replies.md](rich-replies.md) for the ones its HTML loads).
 
