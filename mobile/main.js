@@ -10,10 +10,11 @@ const { makeChatSeal, toB64 } = require('../seal');
 const Backup = require('../backup');
 const Mcp = require('../mcp');
 const Make = require('../make');
+const { followed } = require('../net');
 const { makeNativeFetch, makeNativeDisk, makeNativeCrypto } = require('./native');
 
 const Javc = registerPlugin('Javc');
-const nativeFetch = makeNativeFetch(Javc);
+const nativeFetch = followed(makeNativeFetch(Javc));
 const keyring = makeNativeCrypto(Javc); // the Android Keystore or the iOS Keychain: wraps API keys and the chat key
 const store = makeStore({ io: makeNativeDisk(Javc), crypto: keyring });
 const seal = makeChatSeal({ io: makeNativeDisk(Javc), crypto: keyring, chats: makeNativeDisk(Javc, 'chats') }); // chats are encrypted (seal.js)
@@ -48,7 +49,7 @@ const PHONE_EXPORT_MAX = 22 * 1024 * 1024, PHONE_EXPORT_FILES = 16 * 1024 * 1024
 /** A file attach_file names by URL; a phone has no paths to read. The user approved it first. */
 const readFile = async (ref, signal) => {
   if (!ref.url) throw new Error('Files on a computer can only be attached in the desktop app.');
-  return Mcp.fetchFile(ref.url, nativeFetch, signal, PHONE_FILE_MAX);
+  return Mcp.fetchFile(ref.url, nativeFetch, signal, PHONE_FILE_MAX, ref.redirectedFrom);
 };
 
 let current = null; // the reply in progress; the page runs one at a time and locks everything else meanwhile

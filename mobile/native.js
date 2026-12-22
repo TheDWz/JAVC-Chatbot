@@ -7,7 +7,8 @@ const bytes = (b64) => { const s = atob(b64), out = new Uint8Array(s.length); fo
 const NULL_BODY = new Set([204, 205, 304]);
 
 /**
- * fetch() through the plugin: no CORS, http:// works for local servers, and the body streams in as it arrives.
+ * fetch() through the plugin: no CORS, http:// works for local servers, and the body streams in as it arrives. A redirect is
+ * handed back as it is; net.js follows it.
  * @param {import('@capacitor/core').Plugin & {httpStart(req: object): Promise<{status: number, headers: object}>, httpAbort(req: object): Promise<void>}} plugin The native plugin: httpStart, httpAbort and "http" events ({id, type: data|end|error}).
  * @returns {(url: string, opts?: object) => Promise<Response>} A fetch that returns a real Response, so api.js uses it exactly like the desktop's.
  */
@@ -22,7 +23,7 @@ function makeNativeFetch(plugin) {
   });
 
   /** Starts the request; resolves once the status and headers arrive, and aborts through `opts.signal` like fetch. */
-  return async function nativeFetch(url, /** @type {{signal?: AbortSignal, method?: string, headers?: HeadersInit, body?: (string|null), redirect?: string}} */ opts = {}) {
+  return async function nativeFetch(url, /** @type {{signal?: AbortSignal, method?: string, headers?: HeadersInit, body?: (string|null)}} */ opts = {}) {
     await listening;
     const signal = opts.signal;
     if (signal?.aborted) throw abortError();
@@ -44,7 +45,7 @@ function makeNativeFetch(plugin) {
     let head;
     try {
       head = await Promise.race([
-        plugin.httpStart({ id, url: String(url), method: opts.method || 'GET', headers: Object.fromEntries(new Headers(opts.headers ?? {})), body: opts.body ?? null, redirect: opts.redirect || 'follow' }), // plain object: a Headers instance (the Anthropic SDK sends one) crosses the bridge as {}
+        plugin.httpStart({ id, url: String(url), method: opts.method || 'GET', headers: Object.fromEntries(new Headers(opts.headers ?? {})), body: opts.body ?? null }), // plain object: a Headers instance (the Anthropic SDK sends one) crosses the bridge as {}
         abortedStart,
       ]);
     } catch (e) {

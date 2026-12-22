@@ -5,6 +5,7 @@
 const { version } = require('./package.json');
 const { toB64 } = require('./seal');
 const { fmtSize } = require('./lib');
+const { redirectOf, HOPS } = require('./net');
 const Make = require('./make');
 
 const PROTOCOL = '2025-11-25';
@@ -336,9 +337,9 @@ async function getJson(fetchFn, url) {
   try { return JSON.parse(await res.text()); } catch { return null; }
 }
 
-/** POSTs a form or JSON and returns the JSON answer; an error answer throws its description, marked `refused`. */
+/** POSTs a form or JSON and returns the JSON answer; an error answer throws its description, marked `refused`. A redirect is an error: the body holds codes and tokens. */
 async function postFor(fetchFn, url, body, json = false) {
-  const res = await reach(fetchFn, url, { method: 'POST', headers: { 'Content-Type': json ? 'application/json' : 'application/x-www-form-urlencoded', Accept: 'application/json' },
+  const res = await reach(fetchFn, url, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': json ? 'application/json' : 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: json ? JSON.stringify(body) : new URLSearchParams(body).toString() });
   const text = await res.text();
   let j = null; try { j = JSON.parse(text); } catch {}
@@ -681,14 +682,26 @@ const tooBig = (max) => `over ${max / 1024 / 1024} MB${max < FILE_MAX ? ', the m
 
 /**
  * A file at an http(s) URL, as {name, mime, data, size}; over `max` bytes is an error, found out while it downloads.
+ * The user approved this address, so a redirect to another site isn't followed: it throws an error with `movedTo`, to ask about.
  * @param {string} url
  * @param {typeof fetch} fetchFn
  * @param {AbortSignal} [signal]
+ * @param {number} [max]
+ * @param {string} [from] The address that names the file, when `url` is where it redirected to.
  */
-async function fetchFile(url, fetchFn, signal, max = FILE_MAX) {
+async function fetchFile(url, fetchFn, signal, max = FILE_MAX, from = url) {
   let u; try { u = new URL(url); } catch { throw new Error("That isn't a web address."); }
   if (!/^https?:$/.test(u.protocol)) throw new Error('Only http and https addresses can be attached.');
-  const res = await fetchFn(u.href, { signal }), big = () => new Error(`The file is ${tooBig(max)}.`);
+  let res;
+  for (let hop = 0; ; hop++) {
+    res = await fetchFn(u.href, { signal, redirect: 'manual' });
+    const next = redirectOf(res, u.href);
+    if (!next) break;
+    if (next.origin !== u.origin) throw Object.assign(new Error(`It redirects to ${next.host}.`), { movedTo: next.href });
+    if (hop === HOPS) throw new Error('Too many redirects');
+    u = next;
+  }
+  const big = () => new Error(`The file is ${tooBig(max)}.`);
   if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`HTTP ${res.status}`); }
   if (Number(res.headers.get('content-length')) > max) { await res.body?.cancel().catch(() => {}); throw big(); }
   const parts = []; let n = 0;
@@ -701,7 +714,7 @@ async function fetchFile(url, fetchFn, signal, max = FILE_MAX) {
   }
   const bytes = new Uint8Array(n); let at = 0;
   for (const p of parts) { bytes.set(p, at); at += p.length; }
-  let name = ''; try { name = decodeURIComponent(u.pathname.split('/').pop() || ''); } catch {}
+  let name = ''; try { name = decodeURIComponent(new URL(from).pathname.split('/').pop() || ''); } catch {}
   return fileFrom(name, res.headers.get('content-type'), bytes);
 }
 
@@ -724,7 +737,7 @@ const ATTACH_DEF = {
  * `create.allowed()`, and attached like the others. `onlyCreate` says create_file is the only tool (see api.js chatStream).
  * @param {Awaited<ReturnType<ReturnType<typeof makeHub>['tools']>>} set
  * @param {{allowed: (server: string, tool: string) => boolean, approve: (info: {server: string, tool: string, args: object, app?: boolean, create?: boolean}) => Promise<string>,
- *   readFile?: (ref: {path?: string, url?: string}, signal?: AbortSignal) => Promise<{name: string, mime: string, data: string, size: number}>,
+ *   readFile?: (ref: {path?: string, url?: string, redirectedFrom?: string}, signal?: AbortSignal) => Promise<{name: string, mime: string, data: string, size: number}>,
  *   create?: {make: (args: object) => Promise<{name: string, mime: string, data: string, size: number}>, allowed: () => boolean | Promise<boolean>}, maxFile?: number}} gate `maxFile`: bytes in one attached file.
  */
 function gated(set, { allowed, approve, readFile, create, maxFile = FILE_MAX }) {
@@ -753,12 +766,18 @@ function gated(set, { allowed, approve, readFile, create, maxFile = FILE_MAX }) 
       f = found.get(args.id);
       if (!f) return `Error: there is no file with id "${args.id}".`;
     } else {
-      const ref = typeof args.path === 'string' && args.path ? { path: args.path } : typeof args.url === 'string' && args.url ? { url: args.url } : null;
+      let ref = /** @type {{path?: string, url?: string, redirectedFrom?: string}|null} */ (typeof args.path === 'string' && args.path ? { path: args.path } : typeof args.url === 'string' && args.url ? { url: args.url } : null);
       if (!ref) return 'Error: call attach_file with an "id", a "path" or a "url".';
       // every path and URL is asked, even after "Always allow": one allowed file must not open the rest of the disk to the model
-      if ((await ask(approve, { server: 'The model', tool: ATTACH, args: ref, app: true }, signal)) === 'deny') return DECLINED;
-      try { f = await (readFile ?? (() => Promise.reject(new Error("files can't be read here"))))(ref, signal); }
-      catch (e) { if (signal?.aborted) throw e; return `Could not attach it: ${e.message}`; }
+      for (let hop = 0; !f; hop++) {
+        if ((await ask(approve, { server: 'The model', tool: ATTACH, args: ref, app: true }, signal)) === 'deny') return DECLINED;
+        try { f = await (readFile ?? (() => Promise.reject(new Error("files can't be read here"))))(ref, signal); }
+        catch (e) {
+          if (signal?.aborted) throw e;
+          if (!e.movedTo || hop === 5) return `Could not attach it: ${e.message}`;
+          ref = { url: e.movedTo, redirectedFrom: ref.redirectedFrom ?? ref.url }; // another site than the one approved: ask again
+        }
+      }
     }
     return add(f, (name) => `Attached "${name}"; the user sees it under your reply. An HTML block in your reply can load it from attachment:${name}`);
   }

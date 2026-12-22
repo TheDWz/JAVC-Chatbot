@@ -39,6 +39,7 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Starts an HTTP request. The call resolves with {status, headers} once they arrive; the body then follows as "http"
     /// events ({id, type: data|end|error}), data as base64. Options: id, url, method, headers, body (text).
+    /// A redirect is handed back like any other answer; net.js follows it.
     @objc func httpStart(_ call: CAPPluginCall) {
         guard let id = call.getString("id"), let raw = call.getString("url"), let url = URL(string: raw) else {
             call.reject("Missing request id or URL")
@@ -403,6 +404,11 @@ private final class HttpRequests: NSObject, URLSessionDataDelegate {
     func abort(id: String) {
         let task = lock.withLock { tasks.removeValue(forKey: id) }
         task?.cancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil) // the 3xx itself is the answer
     }
 
     private func entry(_ task: URLSessionTask) -> Entry? { lock.withLock { byTask[task.taskIdentifier] } }

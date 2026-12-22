@@ -13,7 +13,10 @@ const { makeChatSeal } = require('./seal');
 const Backup = require('./backup');
 const Mcp = require('./mcp');
 const Make = require('./make');
+const { followed } = require('./net');
 const { makeDisk, migrateLegacy } = require('./disk');
+
+const netFetch = followed(fetch);
 
 // Rich replies (HTML/CSS/JS from the model) run in sandboxed iframes loaded from this scheme. Being a non-local scheme,
 // the documents don't inherit the app's CSP; the `sandbox` header and attribute keep them in an opaque origin with no access to the app.
@@ -68,7 +71,7 @@ ipcMain.handle('profiles:key', (_e, id) => store.key(id));
 ipcMain.handle('search:save', (_e, p) => store.saveSearch(p));
 ipcMain.handle('search:key', () => store.searchKey());
 ipcMain.handle('clipboard:write', (_e, text) => clipboard.writeText(String(text ?? '')));
-ipcMain.handle('models:list', async (_e, profileId) => { const s = await store.load({ profileId }); return api.listModelsDetailed(s.endpoint, s.key); });
+ipcMain.handle('models:list', async (_e, profileId) => { const s = await store.load({ profileId }); return api.listModelsDetailed(s.endpoint, s.key, netFetch); });
 
 const running = new Map(); // request id -> AbortController, so the Stop button can cancel a reply
 ipcMain.handle('chat:abort', (_e, id) => running.get(id)?.abort());
@@ -81,7 +84,7 @@ ipcMain.handle('chat:send', async (e, id, messages, opts) => {
     const sum = opts?.summary, s = await store.load(sum ? { profileId: sum.profileId } : { search: !!opts?.search });
     const { model, extra, search, mcp, files } = api.requestArgs(s, opts);
     const tools = mcp || files ? await Mcp.replyTools(hub, store, { approve: approver(e.sender), onDelta, signal: ctl.signal, readFile, mcp, ...(files && { make: (a) => Make.makeFile(a, loadMake) }) }) : undefined;
-    return await chats.keepFiles(await api.chatStream(s.endpoint, s.key, model, messages, extra, onDelta, undefined, ctl.signal, search, tools));
+    return await chats.keepFiles(await api.chatStream(s.endpoint, s.key, model, messages, extra, onDelta, netFetch, ctl.signal, search, tools));
   } finally { running.delete(id); }
 });
 
@@ -101,7 +104,7 @@ async function expireMade() {
 /** A file attach_file names: an absolute path (or file: URL) on this computer, or an http(s) URL. The user approved it first. */
 async function readFile(ref, signal) {
   const p = ref.path ?? (/^file:/i.test(ref.url) ? fileURLToPath(ref.url) : null);
-  if (p === null) return Mcp.fetchFile(ref.url, fetch, signal);
+  if (p === null) return Mcp.fetchFile(ref.url, netFetch, signal, undefined, ref.redirectedFrom);
   if (!path.isAbsolute(p)) throw new Error('Give the full path, starting from the root.');
   const st = await fs.promises.stat(p);
   if (!st.isFile()) throw new Error("That isn't a file.");
@@ -121,6 +124,7 @@ const shellPath = () => (loginPath ??= win32 ? Promise.resolve(process.env.PATH 
 }));
 const quoteWin = (a) => (/[\s"&|<>^]/.test(a) ? '"' + a.replace(/"/g, '""') + '"' : a);
 const hub = Mcp.makeHub({
+  fetchFn: netFetch,
   spawn: async (command, args, env) => {
     const opts = { env: { ...process.env, PATH: await shellPath(), ...env }, stdio: /** @type {['pipe', 'pipe', 'pipe']} */ (['pipe', 'pipe', 'pipe']), windowsHide: true };
     // shortcut: Windows goes through cmd so npx.cmd and uvx.exe resolve; quoting covers spaces and quotes, revisit if a server's args still break

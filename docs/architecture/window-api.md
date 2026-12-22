@@ -44,10 +44,10 @@ The core is written against small interfaces, passed in by whoever builds it:
 | :-- | :-- | :-- | :-- | :-- |
 | Files | `io`: `read`, `write`, `remove`, `list`, `rename` (flat names, `null` for a missing file) | `makeDisk` in `disk.js` | `makeNativeDisk` in `mobile/native.js` | in-memory fakes |
 | Key encryption | `crypto`: `available()`, `enc(text)`, `dec(data)`; may be async. Wraps API keys and the chat key (`seal.js`) | Electron `safeStorage` | `makeNativeCrypto` (Keystore / Keychain) | fakes |
-| Network | `fetchFn(url, opts)` returning a `Response` | Node's global `fetch` | `makeNativeFetch` (no CORS, `http://` allowed) | fakes |
+| Network | `fetchFn(url, opts)` returning a `Response` | Node's global `fetch` | `makeNativeFetch` (no CORS, `http://` allowed) | fakes; both hosts wrap theirs in `net.js` `followed`, which follows redirects |
 | Child processes | `spawn(command, args, env)` | `main.js` (login-shell PATH, process group) | none; local MCP servers report "desktop-only" | fakes |
 | MCP tokens | `auth.get(name)`, `auth.save(name, tokens)` | `store.mcpTokens`, `store.saveMcpTokens` | same | fakes |
-| Attached files | `readFile(ref, signal)` → `{name, mime, data, size}`, for `attach_file`'s `path`/`url` | `main.js`: an absolute path, `file:` URL or http(s) fetch | `mobile/main.js`: http(s) URLs only | fakes |
+| Attached files | `readFile(ref, signal)` → `{name, mime, data, size}`, for `attach_file`'s `path`/`url` (`redirectedFrom` too, when it's asked again after a redirect) | `main.js`: an absolute path, `file:` URL or http(s) fetch | `mobile/main.js`: http(s) URLs only | fakes |
 
 `store.js` and `chats.js` take `{io, crypto}` / `io`; `api.js` takes `fetchFn` as an argument; `mcp.js` takes `makeHub({spawn, fetchFn, auth})`.
 

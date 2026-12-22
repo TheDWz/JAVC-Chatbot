@@ -2200,6 +2200,51 @@ test('chat store: a file left from a lost key is written again when the same fil
   fs.rmSync(dir, { recursive: true }); fs.rmSync(dir + '-set', { recursive: true, force: true });
 });
 
+test('redirects: key headers stay with the first origin, and https never becomes http', async () => {
+  const { followed } = require('./net'), http = require('node:http');
+  const seen = [], listen = (fn) => new Promise((ok) => { const s = http.createServer(async (q, r) => { let b = ''; for await (const c of q) b += c; seen.push({ method: q.method, url: q.url, h: q.headers, b }); fn(q, r); }).listen(0, '127.0.0.1', () => ok(s)); });
+  const other = await listen((q, r) => r.end('other')), there = `http://127.0.0.1:${/** @type {any} */ (other.address()).port}`;
+  const first = await listen((q, r) => {
+    const [, status, to] = /^\/(\d+)\/(.*)$/.exec(q.url) || [];
+    if (!status) return r.end('first');
+    r.writeHead(+status, { location: to === 'other' ? there + '/end' : to === 'loop' ? q.url : '/end' }); r.end('moved');
+  });
+  const base = `http://127.0.0.1:${/** @type {any} */ (first.address()).port}`, get = followed(fetch);
+  const headers = { 'X-Api-Key': 'k', Authorization: 'Bearer t', 'Mcp-Session-Id': 's', 'Content-Type': 'application/json', 'anthropic-version': 'v' };
+  const go = async (path, method = 'POST') => { seen.length = 0; const r = await get(base + path, { method, headers, ...(method === 'POST' && { body: '{"a":1}' }) }); return [await r.text(), seen.at(-1)]; };
+  try {
+    let [text, last] = await go('/307/same');
+    assert.deepStrictEqual([text, last.method, last.b, last.h['x-api-key'], last.h.authorization], ['first', 'POST', '{"a":1}', 'k', 'Bearer t']); // the same origin keeps everything
+    [text, last] = await go('/308/other');
+    assert.deepStrictEqual([text, last.method, last.b, last.h['anthropic-version']], ['other', 'POST', '{"a":1}', 'v']);
+    for (const k of ['x-api-key', 'authorization', 'mcp-session-id']) assert.ok(!(k in last.h), k);
+    for (const c of [301, 302, 303]) { [, last] = await go(`/${c}/same`); assert.deepStrictEqual([last.method, last.b, last.h['content-type']], ['GET', '', undefined]); } // as fetch does
+    await assert.rejects(go('/302/loop', 'GET'), /Too many redirects/);
+    assert.strictEqual(seen.length, 21);
+    assert.strictEqual((await get(base + '/307/other', { redirect: 'manual' })).status, 307);
+    const to = (location) => followed(async () => new Response(null, { status: 302, headers: { location } }))('https://a.example/x');
+    await assert.rejects(to('http://a.example/x'), /https to http/);
+    await assert.rejects(to('file:///etc/passwd'), /not http or https/);
+  } finally { first.close(); other.close(); first.closeAllConnections(); other.closeAllConnections(); }
+});
+
+test('attach_file asks again when an approved address redirects to another site', async () => {
+  const asked = [], moves = { 'https://a.example/get/report.pdf': '/files/9', 'https://a.example/files/9': 'https://cdn.example/xyz?sig=1', 'https://a.example/disk': 'file:///etc/passwd' };
+  const net = async (url) => (moves[url] ? new Response(null, { status: 302, headers: { location: moves[url] } }) : new Response('pdf', { headers: { 'content-type': 'application/pdf' } }));
+  let answer = (a) => (a ? 'once' : 'deny');
+  const set = () => Mcp.gated(fakeSet(), { allowed: () => true, approve: async (i) => { asked.push(i.args); return answer(i.args); }, readFile: (ref, signal) => Mcp.fetchFile(ref.url, net, signal, undefined, ref.redirectedFrom) });
+  const ok = set();
+  assert.match(await ok.call('attach_file', '{"url":"https://a.example/get/report.pdf"}'), /Attached "report\.pdf"/); // still named by the address the model gave
+  assert.deepStrictEqual(asked, [{ url: 'https://a.example/get/report.pdf' }, { url: 'https://cdn.example/xyz?sig=1', redirectedFrom: 'https://a.example/get/report.pdf' }]);
+  answer = (a) => (a.redirectedFrom ? 'deny' : 'once');
+  const no = set();
+  assert.strictEqual(await no.call('attach_file', '{"url":"https://a.example/get/report.pdf"}'), Mcp.DECLINED);
+  assert.strictEqual(no.files.length, 0);
+  asked.length = 0;
+  assert.match(await no.call('attach_file', '{"url":"https://a.example/disk"}'), /not http or https/); // never offered: on the desktop a file: address would be read
+  assert.strictEqual(asked.length, 1);
+});
+
 test('mcp fetchFile: http(s) only, named from the URL and typed from the response, and cut off past 50 MB', async () => {
   const resp = (body, headers = {}) => async () => new Response(body, { headers });
   const f = await Mcp.fetchFile('https://x.example/out/My%20Pic', resp('abc', { 'content-type': 'image/png; charset=x' }));
