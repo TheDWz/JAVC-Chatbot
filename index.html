@@ -85,6 +85,8 @@
     @starting-style { .app:not(.nohist) #histscrim { opacity: 0; } }
   }
 
+  /* Pop-ups: popovers, so they show above an open dialog. This undoes the browser's own popover box. */
+  #errtoast, #toast { inset: auto; margin: 0; overflow: visible; }
   /* Error pop-up */
   #errtoast { position: fixed; left: 50%; top: calc(64px + env(safe-area-inset-top)); z-index: 60; transform: translate(-50%, -10px); opacity: 0; pointer-events: none;
     display: flex; gap: 10px; align-items: flex-start; max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; border-radius: 18px;
@@ -769,7 +771,7 @@
     <p class="sub" id="filesub"></p>
     <img id="fileimg" alt="" hidden>
     <div id="filepreview" class="md" hidden></div>
-    <p id="fileerr" class="perr" hidden></p>
+    <p id="filesaveerr" class="perr" role="alert" hidden></p>
     <div class="btns">
       <button type="submit" class="btn" value="close">Close</button>
       <button type="button" class="btn primary" id="filesave">Save</button>
@@ -861,8 +863,8 @@
   <p id="reasonnote"></p>
 </div>
 <div id="drop">Drop files to attach</div>
-<div id="errtoast" role="alert"></div>
-<div id="toast" role="status"></div>
+<div id="errtoast" role="alert" popover="manual"></div>
+<div id="toast" role="status" popover="manual"></div>
 
 <script src="node_modules/marked/lib/marked.umd.js"></script>
 <script src="lib.js"></script>

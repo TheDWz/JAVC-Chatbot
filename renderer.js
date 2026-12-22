@@ -44,9 +44,11 @@ document.addEventListener('input', (e) => { if (e.target instanceof HTMLTextArea
 const newChat = () => ({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), title: '', created: Date.now(), updated: Date.now(), personaId: state.personaId, messages: [] });
 let state = { profiles: [], activeId: '', templates: [], effort: '', personas: [], personaId: 'default', render: { markdown: true, html: true, css: true, js: true }, theme: { id: 'indigo', gradient: false }, summarizer: { profileId: '', model: '' }, contextLimit: { on: false, tokens: Lib.DEFAULT_CTX }, files: { create: true, ask: true, feedBack: true, keepDays: 0 } }, settings = {}, chat = newChat(), chatList = [], busy = false, toastTimer, errTimer;
 
+/** Shows a pop-up above everything: showing a popover puts it on top of any open dialog, so it's shown anew each time. */
+const raise = (t) => { t.hidePopover(); t.showPopover(); void t.offsetWidth; t.classList.add('show'); }; // reading the width starts the entrance from its hidden look
 // Red pop-up for failures; long server messages stay a little longer so they can be read.
 function showError(text) {
-  const t = $('errtoast'); t.replaceChildren(svg(ICON.alert), el('span', null, text)); t.classList.add('show');
+  const t = $('errtoast'); raise(t); t.replaceChildren(svg(ICON.alert), el('span', null, text));
   clearTimeout(errTimer); errTimer = setTimeout(() => t.classList.remove('show'), Math.min(8000, 3500 + text.length * 25));
 }
 // `settings` is a flat view of the active profile plus the global reasoning level, so the code below can read settings.model etc.
@@ -66,7 +68,7 @@ function refreshPersonaUi() { const bot = personaOf(chat)?.bot; $('input').place
 const isLocal = (u) => /^https?:\/\/(localhost|127\.|\[::1\]|10\.|192\.168\.)/i.test(u || '');
 
 function toast(text) {
-  $('toast').textContent = text; $('toast').classList.add('show');
+  raise($('toast')); $('toast').textContent = text;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), 1800);
 }
 /** Copies text and says so. Both apps copy through native code (Electron's main process, the Android plugin), since the page's own clipboard access is blocked or unreliable. */
@@ -320,11 +322,11 @@ function openFile(f, url) {
   const d = $('filedlg'), img = /** @type {HTMLImageElement} */ ($('fileimg'));
   $('filetitle').textContent = f.name; $('filesub').textContent = `${f.mime} · ${fmtSize(f.size)}`;
   img.hidden = !url; img.src = url; img.alt = f.name;
-  $('fileerr').hidden = true;
+  $('filesaveerr').hidden = true;
   showPreview(f);
   $('filesave').onclick = async () => {
     try { if ((await window.api.saveAttachment(f.ref, f.name, f.mime)).saved) { d.close(); toast('Saved'); } }
-    catch (e) { $('fileerr').textContent = 'Could not save: ' + cleanErr(e); $('fileerr').hidden = false; } // a toast would sit under the dialog
+    catch (e) { $('filesaveerr').textContent = 'Could not save: ' + cleanErr(e); $('filesaveerr').hidden = false; }
   };
   d.showModal(); $('filesave').focus();
 }
@@ -1237,7 +1239,7 @@ $('pform').onsubmit = async (e) => {
     if (keyDirty) p.key = $('key').value; // an untouched key field must never overwrite the stored key
     const st = await window.api.saveProfile(p);
     $('settings').close(); profileSaved(st, !p.id || p.id === state.activeId); toast('Saved');
-  } catch (err) { $('perr').textContent = cleanErr(err); $('perr').hidden = false; } // inline: toasts sit under the modal dialog
+  } catch (err) { $('perr').textContent = cleanErr(err); $('perr').hidden = false; }
 };
 $('pcancel').onclick = () => $('settings').close();
 $('pdelete').onclick = async () => {
@@ -1372,6 +1374,7 @@ $('impform').onsubmit = async (e) => {
 };
 function openPrefs(pane) {
   const now = Lib.themeColors(state.theme); $('c1').value = now.a1; $('c2').value = now.a2; $('gradon').checked = state.theme.gradient; // shortcut: custom colors start from the current theme; they aren't remembered while a preset is active
+  $('fileerr').hidden = true;
   renderThemes(); renderProfiles(); syncReplies(); loadSearchPane(); loadFilesPane(); loadMcpPane(); loadChatsPane(); showPane(pane); $('prefs').showModal(); $('tab-' + pane).focus();
 }
 for (const n of PANES) $('tab-' + n).onclick = () => showPane(n);
@@ -1439,6 +1442,7 @@ function loadFilesPane() {
   $('filenote').hidden = !settings.noFilesFor?.includes(settings.model);
 }
 async function saveFiles(p) {
+  $('fileerr').hidden = true;
   try { applyState(await window.api.patchSettings({ files: p })); }
   catch (e) { $('fileerr').textContent = cleanErr(e); $('fileerr').hidden = false; }
   loadFilesPane();
@@ -1585,7 +1589,7 @@ window.api.onToolApproval?.((/** @type {{server: string, tool: string, args: any
 }));
 
 // ---- Summary model pickers (Settings → Summaries and the persona dialog): a profile, "Chat model" first, then one of that profile's models ----
-/** Fills a picker with `s` ({profileId, model}) chosen. Errors go to `err`, since toasts sit under the modal dialog. */
+/** Fills a picker with `s` ({profileId, model}) chosen. Errors go to `err`. */
 function fillSumPicker(prof, model, s, err) {
   prof.replaceChildren(new Option('Chat model', ''), ...state.profiles.map((p) => new Option(p.name, p.id)));
   prof.value = state.profiles.some((p) => p.id === s.profileId) ? s.profileId : ''; refreshSel(prof);
@@ -1636,6 +1640,6 @@ $('ctxtokens').onchange = () => {
   renderModelBtn();
   showEmpty(); renderLevels();
   refreshList().catch((e) => showError('Could not load chats: ' + cleanErr(e)));
-  if (!state.activeId) { openProfileDialog(true); if (first.notice) { $('perr').textContent = first.notice; $('perr').hidden = false; } } // toasts sit under the modal dialog
+  if (!state.activeId) { openProfileDialog(true); if (first.notice) { $('perr').textContent = first.notice; $('perr').hidden = false; } }
   else { focusInput(); if (first.notice) showError(first.notice); }
 })();
