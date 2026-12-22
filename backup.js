@@ -125,21 +125,25 @@ async function readExport(t, passphrase = '') {
  * The attached files of each chat that is saved go first; the store names a file by its contents, so the chats' references still match.
  * @param {{list(): Promise<{id: string, updated: number}[]>, save(chat: object): Promise<void>, saveFile(data: string, made?: boolean): Promise<string>}} store The chat store.
  * @param {{chats: any[], skipped: number, files?: Record<string, string>}} got What readExport returned.
- * @returns {Promise<{added: number, updated: number, kept: number, skipped: number, ids: string[]}>} `ids` are the chats replaced.
+ * @returns {Promise<{added: number, updated: number, kept: number, skipped: number, ids: string[], filesTooBig: number}>} `ids` are the chats replaced; files over `maxFile` bytes (a phone's limit) are left out and counted in `filesTooBig`.
  */
-async function mergeInto(store, { chats, skipped, files = {} }) {
+async function mergeInto(store, { chats, skipped, files = {} }, maxFile = Infinity) {
   const have = new Map((await store.list()).map((c) => [c.id, c.updated])), newest = new Map();
   for (const c of chats) if (!newest.has(c.id) || c.updated > newest.get(c.id).updated) newest.set(c.id, c); // the same id twice: the newer copy
-  let added = 0, kept = 0; const ids = [];
+  let added = 0, kept = 0; const ids = [], tooBig = new Set();
   for (const c of newest.values()) {
     if (!have.has(c.id)) added++;
     else if (c.updated > have.get(c.id)) ids.push(c.id);
     else { kept++; continue; }
     const made = new Set(c.messages.flatMap((m) => [m, ...(Array.isArray(m?.versions) ? m.versions : [])]).flatMap((m) => m?.attachments || []).filter((a) => a?.made).map((a) => a.ref));
-    for (const ref of filesOf(c)) if (Object.hasOwn(files, ref)) await store.saveFile(files[ref], made.has(ref)); // the same ref back: created files hash apart
+    for (const ref of filesOf(c)) {
+      if (!Object.hasOwn(files, ref)) continue;
+      if (files[ref].length > maxFile * 4 / 3 + 4) tooBig.add(ref); // base64: 4 characters per 3 bytes
+      else await store.saveFile(files[ref], made.has(ref)); // the same ref back: created files hash apart
+    }
     await store.save(c);
   }
-  return { added, updated: ids.length, kept, skipped, ids };
+  return { added, updated: ids.length, kept, skipped, ids, filesTooBig: tooBig.size };
 }
 
 module.exports = { collect, buildExport, exportName, personaNames, readExport, mergeInto, transcript };

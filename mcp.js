@@ -676,24 +676,27 @@ function makeHub({ spawn, fetchFn = (url, opts) => fetch(url, opts), auth }) {
   };
 }
 
+/** Why a file over `max` bytes isn't attached. */
+const tooBig = (max) => `over ${max / 1024 / 1024} MB${max < FILE_MAX ? ', the most the phone app can take' : ''}`;
+
 /**
- * A file at an http(s) URL, as {name, mime, data, size}; over FILE_MAX bytes is an error, found out while it downloads.
+ * A file at an http(s) URL, as {name, mime, data, size}; over `max` bytes is an error, found out while it downloads.
  * @param {string} url
  * @param {typeof fetch} fetchFn
  * @param {AbortSignal} [signal]
  */
-async function fetchFile(url, fetchFn, signal) {
+async function fetchFile(url, fetchFn, signal, max = FILE_MAX) {
   let u; try { u = new URL(url); } catch { throw new Error("That isn't a web address."); }
   if (!/^https?:$/.test(u.protocol)) throw new Error('Only http and https addresses can be attached.');
-  const res = await fetchFn(u.href, { signal }), big = () => new Error('The file is over 50 MB.');
+  const res = await fetchFn(u.href, { signal }), big = () => new Error(`The file is ${tooBig(max)}.`);
   if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`HTTP ${res.status}`); }
-  if (Number(res.headers.get('content-length')) > FILE_MAX) { await res.body?.cancel().catch(() => {}); throw big(); }
+  if (Number(res.headers.get('content-length')) > max) { await res.body?.cancel().catch(() => {}); throw big(); }
   const parts = []; let n = 0;
   const reader = res.body?.getReader();
   for (;;) {
     const { done, value } = reader ? await reader.read() : { done: true, value: null };
     if (done) break;
-    if ((n += value.length) > FILE_MAX) { await reader.cancel().catch(() => {}); throw big(); }
+    if ((n += value.length) > max) { await reader.cancel().catch(() => {}); throw big(); }
     parts.push(value);
   }
   const bytes = new Uint8Array(n); let at = 0;
@@ -722,20 +725,20 @@ const ATTACH_DEF = {
  * @param {Awaited<ReturnType<ReturnType<typeof makeHub>['tools']>>} set
  * @param {{allowed: (server: string, tool: string) => boolean, approve: (info: {server: string, tool: string, args: object, app?: boolean, create?: boolean}) => Promise<string>,
  *   readFile?: (ref: {path?: string, url?: string}, signal?: AbortSignal) => Promise<{name: string, mime: string, data: string, size: number}>,
- *   create?: {make: (args: object) => Promise<{name: string, mime: string, data: string, size: number}>, allowed: () => boolean | Promise<boolean>}}} gate
+ *   create?: {make: (args: object) => Promise<{name: string, mime: string, data: string, size: number}>, allowed: () => boolean | Promise<boolean>}, maxFile?: number}} gate `maxFile`: bytes in one attached file.
  */
-function gated(set, { allowed, approve, readFile, create }) {
+function gated(set, { allowed, approve, readFile, create, maxFile = FILE_MAX }) {
   // shortcut: every file a tool returns stays in `found` until the reply ends (Blender's `look` can return dozens); drop the oldest if that bites
   const found = new Map(), files = /** @type {{name: string, mime: string, data: string, size: number, made?: boolean, source?: string}[]} */ ([]), offer = set.defs.length > 0;
   const keep = (f) => {
-    if (f.size > FILE_MAX) return `[file "${f.name}" is over 50 MB, too large to attach: save it to a file and attach it by path]`;
+    if (f.size > maxFile) return `[file "${f.name}" is ${tooBig(maxFile)}, too large to attach${maxFile < FILE_MAX ? '' : ': save it to a file and attach it by path'}]`;
     const id = 'f' + (found.size + 1); found.set(id, f);
     return `[file "${f.name}" (${f.mime}, ${fmtSize(f.size)}): attach_file {"id": "${id}"} attaches it to your reply]`;
   };
   const full = () => files.length >= FILES_MAX && `Not attached: a reply can have at most ${FILES_MAX} files.`;
   /** Attaches file `f` unless it's too big or already attached; `said(name)` is what the model hears when it is. */
   const add = (f, said) => {
-    if (f.size > FILE_MAX) return 'Could not attach it: the file is over 50 MB.';
+    if (f.size > maxFile) return `Could not attach it: the file is ${tooBig(maxFile)}.`;
     const same = files.find((x) => x.data === f.data && !x.made === !f.made); // a created file is kept apart from the same bytes attached (chats.saveFile)
     if (same) return `It is already attached as "${same.name}".`;
     let name = f.name;
@@ -797,10 +800,10 @@ const NO_TOOLS = { defs: [], has: () => false, label: () => '', info: () => null
  * @param {{mcpForReply: () => Promise<{servers: object, allow: Record<string, string[]>}>, mcpAutoApprove: () => Promise<boolean>, allowMcpTool: (server: string, tool: string) => Promise<unknown>,
  *   filesForReply?: () => Promise<{ask: boolean}>, allowCreate?: () => Promise<unknown>}} store `filesForReply` and `allowCreate` are needed with `make`.
  * @param {{approve: (info: {server: string, tool: string, args: object}) => Promise<string>, onDelta: (d: object) => void, signal?: AbortSignal,
- *   readFile?: Parameters<typeof gated>[1]['readFile'], mcp?: boolean, make?: (args: object) => Promise<{name: string, mime: string, data: string, size: number}>}} reply
+ *   readFile?: Parameters<typeof gated>[1]['readFile'], mcp?: boolean, make?: (args: object) => Promise<{name: string, mime: string, data: string, size: number}>, maxFile?: number}} reply
  *   `readFile` reads what attach_file names by path or URL; `make` makes what create_file asks for (make.js `makeFile`).
  */
-async function replyTools(hub, store, { approve, onDelta, signal, readFile, mcp = true, make }) {
+async function replyTools(hub, store, { approve, onDelta, signal, readFile, mcp = true, make, maxFile }) {
   const note = (text) => onDelta({ reasoning: text + '\n', content: '', note: true });
   let cfg = null;
   if (mcp) {
@@ -816,7 +819,7 @@ async function replyTools(hub, store, { approve, onDelta, signal, readFile, mcp 
   let ask = make ? (await store.filesForReply()).ask : true;
   return gated(set, {
     allowed: (server, tool) => !!allow[server]?.includes(tool),
-    readFile,
+    readFile, maxFile,
     ...(make && { create: { make, allowed: () => !ask } }),
     approve: async (info) => {
       if (await store.mcpAutoApprove()) return 'once'; // Settings → Advanced: tool calls, attach_file paths/URLs and create_file run unasked

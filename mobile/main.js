@@ -6,7 +6,7 @@ const api = require('../api');
 const Lib = require('../lib');
 const makeStore = require('../store');
 const makeChats = require('../chats');
-const { makeChatSeal } = require('../seal');
+const { makeChatSeal, toB64 } = require('../seal');
 const Backup = require('../backup');
 const Mcp = require('../mcp');
 const Make = require('../make');
@@ -41,10 +41,14 @@ const mcpReady = async () => { hub.configure(await store.mcpServers()); return h
 let approve = async () => 'deny'; // until the page registers its dialog
 
 const fileTokens = new Map(); // see Lib.richFiles
+// Bytes in one attached file. Files cross the bridge and are sealed as text, which takes several times their size in memory; a phone gives the app about 200 MB.
+const PHONE_FILE_MAX = 10 * 1024 * 1024;
+// Bytes in an export, and base64 characters of the files inside it. shortcut: it crosses the bridge as one string; send it in parts if people need more
+const PHONE_EXPORT_MAX = 22 * 1024 * 1024, PHONE_EXPORT_FILES = 16 * 1024 * 1024;
 /** A file attach_file names by URL; a phone has no paths to read. The user approved it first. */
 const readFile = async (ref, signal) => {
   if (!ref.url) throw new Error('Files on a computer can only be attached in the desktop app.');
-  return Mcp.fetchFile(ref.url, nativeFetch, signal);
+  return Mcp.fetchFile(ref.url, nativeFetch, signal, PHONE_FILE_MAX);
 };
 
 let current = null; // the reply in progress; the page runs one at a time and locks everything else meanwhile
@@ -108,7 +112,7 @@ window.api = {
       // Linkup goes through nativeFetch too
       const { model, extra, search, mcp, files } = api.requestArgs(s, opts);
       const delta = (/** @type {object} */ d) => onDelta?.(d);
-      const tools = mcp || files ? await Mcp.replyTools(hub, store, { approve: (i) => approve(i), onDelta: delta, signal: ctl.signal, readFile, mcp, ...(files && { make: (a) => Make.makeFile(a, loadMake) }) }) : undefined;
+      const tools = mcp || files ? await Mcp.replyTools(hub, store, { approve: (i) => approve(i), onDelta: delta, signal: ctl.signal, readFile, mcp, maxFile: PHONE_FILE_MAX, ...(files && { make: (a) => Make.makeFile(a, loadMake) }) }) : undefined;
       return await chats.keepFiles(await api.chatStream(s.endpoint, s.key, model, messages, extra, delta, nativeFetch, ctl.signal, search, tools));
     } finally { if (current === ctl) current = null; }
   },
@@ -118,12 +122,14 @@ window.api = {
   resetChatKey: () => seal.reset(),
   /** Writes every chat to a file the user picks with the system's save screen (JSON, text, or JSON locked with a passphrase). */
   exportChats: async (opts) => {
-    const { chats: all, missed, files, filesMissed } = await Backup.collect(chats, opts?.format !== 'txt' || !!opts?.passphrase); // a text export lists files by name only
+    const { chats: all, missed, files, filesMissed } = await Backup.collect(chats, opts?.format !== 'txt' || !!opts?.passphrase, PHONE_EXPORT_FILES); // a text export lists files by name only
     const file = await Backup.buildExport(all, { format: opts?.format, passphrase: opts?.passphrase, names: Backup.personaNames((await store.get()).personas), files });
-    const { saved } = await Javc.saveFile({ name: file.name, mime: file.mime, data: file.text });
+    const bytes = new TextEncoder().encode(file.text);
+    if (bytes.length > PHONE_EXPORT_MAX) throw new Error('the export is too large for this phone. Delete old chats with many images, or export as text.');
+    const { saved } = await Javc.saveFile({ name: file.name, mime: file.mime, data: toB64(bytes), base64: true }); // base64: one emoji in the text would double what Java needs to hold it
     return saved ? { saved: true, count: all.length, missed, filesMissed } : { saved: false };
   },
-  importChats: async (text, passphrase) => Backup.mergeInto(chats, await Backup.readExport(text, passphrase)),
+  importChats: async (text, passphrase) => Backup.mergeInto(chats, await Backup.readExport(text, passphrase), PHONE_FILE_MAX),
   loadChat: (id) => chats.load(id),
   saveChat: (chat) => chats.save(chat),
   deleteChat: (id) => chats.remove(id),

@@ -16,7 +16,7 @@ The user, the app's own page and the provider they configured are trusted.
 | Risk | Control |
 | :-- | :-- |
 | A reply's HTML reads or changes the app | Replies render as DOM, never `innerHTML`. Rich HTML runs in an iframe with `sandbox="allow-scripts"` and no `allow-same-origin`, served from a separate scheme or host with its own CSP header. |
-| A rich frame calls the native bridge (phones) | Android refuses to start without `WEB_MESSAGE_LISTENER` (web view 123+); iOS replaces Capacitor's message handler with `MainFrameOnly`, which drops non-main-frame messages. The iOS self-test checks this (run by hand on a Mac; CI no longer runs it). |
+| A rich frame calls the native bridge (phones) | Android refuses to start without `WEB_MESSAGE_LISTENER` (web view 123+); iOS replaces Capacitor's message handler with `MainFrameOnly`, which drops non-main-frame messages. Android also removes Capacitor's cookie interface, the one other thing a frame could call to change something. The iOS self-test checks this (run by hand on a Mac; CI no longer runs it). |
 | Rich content uses camera, microphone, location, notifications | Desktop permission handlers always deny; Android's Chrome client and iOS's `PermissionGuard` deny. |
 | The page makes network calls or loads remote script | The page CSP is `default-src 'self'; script-src 'self'; img-src data:; frame-src` for the sandbox scheme only. All network goes through the host. |
 | Links navigate the app away | Desktop: new windows denied, `will-navigate` blocked, only `http(s)` and `mailto` open externally. Plugins' `openUrl` allow http(s) only. |
@@ -34,7 +34,7 @@ The user, the app's own page and the provider they configured are trusted.
 | A damaged file loses data | Atomic fsync'd writes; a damaged settings file is quarantined, not overwritten; chat list repair. |
 | An API key follows a redirect | Android's HTTP bridge follows redirects itself (at most 20; 307/308 keep the method and body, 303 and a POST's 301/302 become a GET): https never redirects to http; once a hop leaves the first URL's origin, only a safelist of non-secret headers goes along, so no key, token or session header does; `redirect: 'manual'` and `'error'` are honored. The cross-origin case is smoke-tested. |
 | Path tricks in storage | Flat names only; chat ids match `^[a-z0-9-]+$`; native file paths are canonicalized under the app folder. |
-| Huge input | Rich pages capped at 2,000,000 characters; MCP output capped (32 MB per message from a server, 20,000 characters to the model); a reply's attached files capped (50 MB each, 20 per reply); user attachments limited in count and size. |
+| Huge input | Rich pages capped at 2,000,000 characters; MCP output capped (32 MB per message from a server, 20,000 characters to the model); a reply's attached files capped (50 MB each, 10 MB on phones, 20 per reply); user attachments limited in count and size. |
 
 ## Deliberately not covered (know the limits)
 

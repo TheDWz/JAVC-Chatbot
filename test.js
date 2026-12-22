@@ -238,7 +238,7 @@ test('backup: JSON export round-trips, and import adds new chats and replaces on
   const newer = { id: 'c2', title: 'Other, newer', updated: 99, messages: [] };
   await store.save(newer);
   const r = await Backup.mergeInto(store, read);
-  assert.deepStrictEqual(r, { added: 0, updated: 1, kept: 1, skipped: 0, ids: ['c1'] });
+  assert.deepStrictEqual(r, { added: 0, updated: 1, kept: 1, skipped: 0, ids: ['c1'], filesTooBig: 0 });
   assert.strictEqual((await store.load('c1')).title, 'Trip'); // the export's copy was newer
   assert.strictEqual((await store.load('c2')).title, 'Other, newer'); // this device's copy was newer
   assert.deepStrictEqual((await store.list()).map((c) => c.id), ['c2', 'c1', 'c3']);
@@ -2082,6 +2082,8 @@ test('mcp attach_file: ids attach without asking; paths and URLs are approved fi
   assert.deepStrictEqual([asked.length, read.length], [n, r]); // full: nothing asked or downloaded
   const big = Mcp.gated({ ...fakeSet(), run: async (n, a, s, keep) => keep({ name: 'huge.bin', mime: 'x/y', data: 'AAAA', size: Mcp.FILE_MAX + 1 }) }, { allowed: () => true, approve: async () => 'once' });
   assert.match(await big.call('mcp__ed__echo', '{}'), /over 50 MB, too large to attach: save it to a file and attach it by path/);
+  const phone = Mcp.gated({ ...fakeSet(), run: async (n, a, s, keep) => keep({ name: 'big.bin', mime: 'x/y', data: 'AAAA', size: 11 * 1024 * 1024 }) }, { allowed: () => true, approve: async () => 'once', maxFile: 10 * 1024 * 1024 });
+  assert.strictEqual(await phone.call('mcp__ed__echo', '{}'), '[file "big.bin" is over 10 MB, the most the phone app can take, too large to attach]'); // no path advice: a phone has none
   assert.ok(!Mcp.gated({ ...fakeSet(), defs: [] }, { allowed: () => true, approve: async () => 'once' }).has('attach_file')); // no MCP tools, no attach_file
 });
 
@@ -2177,6 +2179,11 @@ test('backup: a JSON export carries the attached files, and import saves them ba
   const att = [{ name: 'p.png', ref }], twice = { id: 'c9', updated: 1, messages: [{ role: 'assistant', content: 'x', attachments: att, versions: [{ content: 'w', attachments: att }, { content: 'x', attachments: att }] }] };
   await Backup.mergeInto(spy, { chats: [twice], skipped: 0, files: read.files });
   assert.deepStrictEqual(written, [PNG]); // one file used three times is saved once
+  written.length = 0;
+  const size = Buffer.from(PNG, 'base64').length, small = await Backup.mergeInto(spy, { chats: [twice], skipped: 0, files: read.files }, size - 8);
+  assert.deepStrictEqual([small.added, small.filesTooBig, written], [1, 1, []]); // over a phone's limit: the chat comes in without it
+  await Backup.mergeInto(spy, { chats: [twice], skipped: 0, files: read.files }, size);
+  assert.deepStrictEqual(written, [PNG]);
   for (const d of [dir, fresh.dir]) { fs.rmSync(d, { recursive: true }); fs.rmSync(d + '-set', { recursive: true, force: true }); }
 });
 
@@ -2201,6 +2208,7 @@ test('mcp fetchFile: http(s) only, named from the URL and typed from the respons
   await assert.rejects(Mcp.fetchFile('https://x.example/a', resp('x', { 'content-length': String(Mcp.FILE_MAX + 1) })), /over 50 MB/);
   const endless = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(8 * 1024 * 1024)); } });
   await assert.rejects(Mcp.fetchFile('https://x.example/a', async () => new Response(endless)), /over 50 MB/);
+  await assert.rejects(Mcp.fetchFile('https://x.example/a', resp('12345'), undefined, 4), /the most the phone app can take/); // the host's own limit
   await assert.rejects(Mcp.fetchFile('https://x.example/a', async () => new Response('no', { status: 404 })), /HTTP 404/);
 });
 

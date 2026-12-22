@@ -1378,7 +1378,7 @@ $('expbtn').onclick = async () => {
   $('expbtn').disabled = true;
   try {
     const r = await window.api.exportChats({ format: $('expformat').value, passphrase: pass });
-    if (r.saved) toast(`Exported ${plural(r.count, 'chat')}${r.missed ? `; ${r.missed} couldn't be read` : ''}${r.filesMissed ? `; ${plural(r.filesMissed, 'attached file')} left out (unreadable, or over the 200 MB an export holds)` : ''}`);
+    if (r.saved) toast(`Exported ${plural(r.count, 'chat')}${r.missed ? `; ${r.missed} couldn't be read` : ''}${r.filesMissed ? `; ${plural(r.filesMissed, 'attached file')} left out (unreadable, or too much for one export)` : ''}`);
   } catch (e) { fail('Could not export: ' + cleanErr(e)); }
   finally { $('expbtn').disabled = false; }
 };
@@ -1406,7 +1406,7 @@ async function importNow(pass, err) {
   try { r = await window.api.importChats(importText, pass); }
   catch (e) { err.textContent = cleanErr(e); err.hidden = false; return false; }
   importText = '';
-  const extra = [r.updated && `${r.updated} updated`, r.kept && `${r.kept} already up to date`, r.skipped && `${r.skipped} skipped`].filter(Boolean);
+  const extra = [r.updated && `${r.updated} updated`, r.kept && `${r.kept} already up to date`, r.skipped && `${r.skipped} skipped`, r.filesTooBig && `${plural(r.filesTooBig, 'attached file')} left out, over the 10 MB a phone can take`].filter(Boolean);
   toast(`Imported ${plural(r.added + r.updated, 'chat')}${extra.length ? ` (${extra.join(', ')})` : ''}`);
   await refreshList().catch((e) => showError('Could not load chats: ' + cleanErr(e)));
   const open = opening || chat.id;
