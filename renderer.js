@@ -575,7 +575,18 @@ function versionNav(m) {
   nav.append(arrow(ICON.left, 'Previous version', -1), el('span', 'vcount', `${v + 1}/${n}`), arrow(ICON.right, 'Next version', 1));
   return nav;
 }
-const rerender = (top = $('scroll').scrollTop) => { renderChat(); $('scroll').scrollTop = top; };
+/** Redraws the chat where the user was reading it. Edit boxes that are open stay open with their text, except on message `saved`. */
+function rerender(top = $('scroll').scrollTop, saved = -1) {
+  const rows = () => /** @type {NodeListOf<HTMLElement>} */ ($('log').querySelectorAll(':scope > .row')); // one per message
+  const drafts = [...rows()].map((r) => /** @type {HTMLTextAreaElement|null} */ (r.querySelector('.edit textarea'))?.value);
+  renderChat();
+  for (const [i, r] of rows().entries()) {
+    if (drafts[i] === undefined || i === saved) continue;
+    /** @type {HTMLElement} */ (r.querySelector('.actions').lastElementChild).click(); // Edit is always the last button
+    const ta = /** @type {HTMLTextAreaElement} */ (r.querySelector('.edit textarea')); ta.value = drafts[i]; fitBox(ta);
+  }
+  $('scroll').scrollTop = top;
+}
 /** Puts `next` in place of message `m`, saves and redraws. The title follows the first message unless it was changed. */
 function setMsg(m, next) {
   if (waiting()) return;
@@ -583,7 +594,7 @@ function setMsg(m, next) {
   if (i < 0) return;
   if (i === 0 && m.role === 'user' && chat.title === titleOf(m.text, m.files)) chat.title = titleOf(next.text, next.files);
   if (i < (chat.summary?.upto ?? 0)) delete chat.summary; // it no longer says what this message says; a new one is made when needed
-  chat.messages[i] = next; persist(); rerender();
+  chat.messages[i] = next; persist(); rerender(undefined, i);
 }
 
 // Edit adds a version of the message; later messages stay, and a later Regenerate uses the edited text.
@@ -596,7 +607,7 @@ function editMsg(m, body, bubble, actions) {
   const hide = [bubble, actions].filter(Boolean);
   const close = () => { box.remove(); for (const n of hide) n.style.display = ''; actions.lastElementChild.focus(); }; // Edit is always the last button
   cancel.onclick = close;
-  ta.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  ta.onkeydown = (e) => { if (e.key === 'Escape' && !e.isComposing) { e.stopPropagation(); close(); } };
   save.onclick = () => {
     if (waiting()) return; // the box can stay open while a new message is sent
     const text = ta.value.trim();
@@ -813,6 +824,7 @@ $('modelbtn').onclick = () => ($('modelpop').hidden ? openModelPop() : closeMode
 $('modelbtn').onkeydown = (e) => { if (e.key === 'ArrowDown' && $('modelpop').hidden) { e.preventDefault(); openModelPop(); } };
 $('modelq').oninput = filterModels;
 $('modelq').onkeydown = (e) => {
+  if (e.isComposing) return;
   if (e.key === 'ArrowDown') { e.preventDefault(); setHi(modelHi + 1); }
   else if (e.key === 'ArrowUp') { e.preventDefault(); setHi(modelHi - 1); }
   else if (e.key === 'Enter') { e.preventDefault(); if (modelShown[modelHi]) pickModel(modelShown[modelHi]); }
@@ -989,6 +1001,7 @@ async function send() {
   if (cmd) return runCommand(cmd, text);
   if (busy) return;
   if (attaching) return toast('Wait for the files to finish attaching');
+  if (pending.length > MAX_FILES) return toast(`Max ${MAX_FILES} files per message`); // a failed message's files came back next to newer ones
   if ((!text && !pending.length) || waiting() || !ready()) return;
   const atts = pending; pending = []; renderChips();
   $('input').value = ''; fitBox($('input'));
@@ -1004,7 +1017,7 @@ async function send() {
     // drop the failed turn and put the draft back in front of whatever was typed meanwhile
     chat.messages.pop(); userRow.remove();
     $('input').value = [text, $('input').value].filter(Boolean).join('\n'); fitBox($('input'));
-    pending = [...atts, ...pending].slice(0, MAX_FILES); renderChips();
+    pending = [...atts, ...pending]; renderChips();
     if (chat.messages.length) persist(); // keeps a summary made before the reply failed, and the tokens it used
   }
 }
@@ -1055,7 +1068,7 @@ async function regenerate(m) {
   };
   const t = m.role === 'user' ? i + 1 : i, base = prev[t]?.role === 'assistant' ? prev[t] : undefined;
   if (t < (chat.summary?.upto ?? 0)) delete chat.summary; // it covers messages that are being dropped
-  chat.messages = prev.slice(0, t); renderChat();
+  chat.messages = prev.slice(0, t); rerender(); scrollDown();
   let out;
   try { out = await generate(base); } catch { return restore(); }
   if (out.error) { restore(); showError('Regenerate was cut off, so the previous reply was kept: ' + out.error); }
@@ -1169,10 +1182,9 @@ $('histscrim').onclick = () => applyHist(false); // narrow screens: tapping besi
 /* exported closeTopLayer */
 function closeTopLayer() {
   if (closeSelPop()) return true;
-  const rich = /** @type {HTMLElement|null} */ (document.querySelector('.richview')); if (rich) { /** @type {HTMLElement|null} */ (rich.querySelector('.richview-bar .btn'))?.click(); return true; }
-  // Settings is the only dialog that opens another (the profile editor) on top of itself, so close any other one first.
-  const open = [.../** @type {NodeListOf<HTMLDialogElement>} */ (document.querySelectorAll('dialog[open]'))], dlg = open.find((d) => d.id !== 'prefs') || open[0];
+  const dlg = document.elementFromPoint(1, 1)?.closest('dialog'); // the topmost open dialog: its backdrop covers the page, and what's under it is inert
   if (dlg) { dlg.close(); return true; }
+  const rich = /** @type {HTMLElement|null} */ (document.querySelector('.richview')); if (rich) { /** @type {HTMLElement|null} */ (rich.querySelector('.richview-bar .btn'))?.click(); return true; }
   if (!$('modelpop').hidden) { closeModelPop(); return true; }
   if (!$('morepop').hidden) { closeMore(); return true; }
   if (narrow() && !document.querySelector('.app').classList.contains('nohist')) { applyHist(false); return true; }
@@ -1241,12 +1253,14 @@ function openDup(c) {
 $('dupcancel').onclick = () => $('dupdlg').close();
 $('dupform').onsubmit = async (e) => {
   e.preventDefault(); $('duperr').hidden = true;
+  const go = /** @type {HTMLButtonElement} */ (e.submitter); go.disabled = true; // a second press would make a second copy
   try {
     const src = await window.api.loadChat(dupSource.id), now = Date.now();
     const copy = { ...src, id: newChat().id, title: `${src.title || 'New chat'} (copy)`, created: now, updated: now, personaId: $('dupsel').value };
     await window.api.saveChat(copy);
     $('dupdlg').close(); await selectPersona(copy.personaId); await refreshList(); await openChat(copy.id); toast('Chat duplicated');
   } catch (err) { $('duperr').textContent = cleanErr(err); $('duperr').hidden = false; }
+  finally { go.disabled = false; }
 };
 
 let editingId = null, delTimer, keyDirty = false; // editingId null = creating a new profile
@@ -1327,6 +1341,7 @@ addEventListener('dragleave', (e) => { if (hasFiles(e) && --dragDepth <= 0) { dr
 addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
 addEventListener('drop', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth = 0; $('drop').classList.remove('on'); attach([...e.dataTransfer.files]); });
 $('input').onkeydown = (e) => {
+  if (e.isComposing) return; // the keys belong to the input method (Japanese, Chinese…): Enter picks a word
   // While what's typed is part of a command, the menu takes the keys; past it, the rows are only reminders
   const t = $('input').value, list = $('cmdpop').hidden ? [] : cmdMatches(), c = list.some((x) => x.stem.startsWith(t)) ? list[cmdHi] : undefined;
   if (c && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); cmdHi = (cmdHi + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length; return renderCmdMenu(); }
@@ -1442,7 +1457,7 @@ $('prefs').querySelector('[role=tablist]').onkeydown = (e) => {
 };
 $('prefsclose').onclick = () => $('prefs').close();
 $('prefs').onclose = () => {
-  if (prefsDirty && !busy && chat.messages.length) rerender();
+  if (prefsDirty && !(busy || hold || opening) && chat.messages.length) rerender();
   prefsDirty = false; // shortcut: a reply that is still streaming keeps its old look until the chat is reopened
 };
 
@@ -1510,8 +1525,8 @@ $('fileask').onchange = () => saveFiles({ ask: $('fileask').checked });
 $('filefeed').onchange = () => saveFiles({ feedBack: $('filefeed').checked });
 $('filekeep').onchange = () => saveFiles({ keepDays: Number($('filekeep').value) });
 $('filetools').onclick = async () => { // Settings → Tools: offer file creation again to a model that turned it down once
-  settings.noFilesFor = (settings.noFilesFor || []).filter((m) => m !== settings.model);
-  try { applyState(await window.api.patchSettings({ noFilesFor: settings.noFilesFor })); } catch (e) { showError(cleanErr(e)); }
+  try { applyState(await window.api.patchSettings({ noFilesFor: (settings.noFilesFor || []).filter((m) => m !== settings.model) })); }
+  catch (e) { return showError(cleanErr(e)); }
   loadFilesPane(); toast('File creation will be offered again');
 };
 

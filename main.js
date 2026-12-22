@@ -137,7 +137,7 @@ const shellPath = () => (loginPath ??= win32 ? Promise.resolve(process.env.PATH 
   shell.stdout?.on('data', (d) => { out += d; if (found() !== undefined) done(); });
   setTimeout(done, 5500);
 }));
-const quoteWin = (a) => (/[\s"&|<>^]/.test(a) ? '"' + a.replace(/"/g, '""') + '"' : a);
+const quoteWin = (a) => (!a || /[\s"&|<>^]/.test(a) ? '"' + a.replace(/"/g, '""') + '"' : a);
 const hub = Mcp.makeHub({
   fetchFn: mcpFetch,
   spawn: async (command, args, env) => {

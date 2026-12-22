@@ -351,13 +351,13 @@ async function getJson(fetchFn, url) {
   try { return JSON.parse(await res.text()); } catch { return null; }
 }
 
-/** POSTs a form or JSON and returns the JSON answer; an error answer throws its description, marked `refused`. A redirect is an error: the body holds codes and tokens. */
+/** POSTs a form or JSON and returns the JSON answer; an error answer throws its description, marked `refused` when the server turned the request down rather than being in trouble or busy. A redirect is an error: the body holds codes and tokens. */
 async function postFor(fetchFn, url, body, json = false) {
   const res = await reach(fetchFn, url, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': json ? 'application/json' : 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: json ? JSON.stringify(body) : new URLSearchParams(body).toString() });
   const text = await res.text();
   let j = null; try { j = JSON.parse(text); } catch {}
-  if (!res.ok) throw Object.assign(new Error(`${new URL(url).host} said: ${j?.error_description || j?.error || `HTTP ${res.status} ${text.slice(0, 200)}`}`), { refused: true });
+  if (!res.ok) throw Object.assign(new Error(`${new URL(url).host} said: ${j?.error_description || j?.error || `HTTP ${res.status} ${text.slice(0, 200)}`}`), { refused: /^4(?!08|29)/.test(String(res.status)) });
   if (!isObj(j)) throw new Error(`${new URL(url).host} didn't answer with JSON`);
   return j;
 }
@@ -528,7 +528,7 @@ function resultText(res, keep) {
   let text = parts.join('\n');
   if (!text.trim() && res?.structuredContent !== undefined) text = JSON.stringify(res.structuredContent);
   if (res?.isError) text = 'Tool error: ' + (text || 'unknown error');
-  if (text.length > RESULT_MAX) text = text.slice(0, RESULT_MAX) + `\n[cut off after ${RESULT_MAX} characters]`;
+  if (text.length > RESULT_MAX) text = text.slice(0, RESULT_MAX).replace(/[\uD800-\uDBFF]$/, '') + `\n[cut off after ${RESULT_MAX} characters]`;
   return [text, ...hints].filter(Boolean).join('\n') || '(no output)';
 }
 
@@ -780,7 +780,7 @@ function gated(set, { allowed, approve, readFile, create, maxFile = FILE_MAX }) 
   async function attach(args, signal) {
     if (full()) return full(); // before asking or downloading anything
     let f;
-    if (typeof args.id === 'string') {
+    if (typeof args.id === 'string' && args.id) { // some models send every argument, the unused ones empty
       f = found.get(args.id);
       if (!f) return `Error: there is no file with id "${args.id}".`;
     } else {

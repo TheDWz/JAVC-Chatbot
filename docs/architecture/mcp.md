@@ -33,7 +33,7 @@ The page (`renderer.js` `runCommand`) sends `saveMcp({add: {name, entry}, enable
 
 ## OAuth sign-in (remote servers)
 
-`signIn` and `discover` implement: protected-resource metadata (RFC 9728), authorization-server metadata (RFC 8414), dynamic client registration, PKCE (S256), the `resource` parameter, and `state` and issuer checks. Endpoints must be `https://` (or HTTP to this machine). Tokens are saved encrypted per server through `auth.save`; `refreshTokens` runs once at a time per server, refreshes halfway through a short-lived token, keeps the current token if the sign-in server can't be reached, and drops a refresh that finishes after sign-out.
+`signIn` and `discover` implement: protected-resource metadata (RFC 9728), authorization-server metadata (RFC 8414), dynamic client registration, PKCE (S256), the `resource` parameter, and `state` and issuer checks. Endpoints must be `https://` (or HTTP to this machine). Tokens are saved encrypted per server through `auth.save`; `refreshTokens` runs once at a time per server, refreshes halfway through a short-lived token, keeps the current token if the sign-in server can't be reached or answers with a redirect, 408, 429 or 5xx (only another 4xx means signing in again), and drops a refresh that finishes after sign-out.
 
 The browser's return is host-specific and passed in as `{openUrl, listen}`:
 

@@ -1577,6 +1577,7 @@ test('mcp toolNames and resultText: safe unique names; results flattened, marked
   assert.strictEqual(Mcp.resultText({ content: [], structuredContent: { n: 1 } }), '{"n":1}');
   assert.strictEqual(Mcp.resultText({ content: [{ type: 'text', text: 'nope' }], isError: true }), 'Tool error: nope');
   assert.match(Mcp.resultText({ content: [{ type: 'text', text: 'x'.repeat(30000) }] }), /\[cut off after 20000 characters\]$/);
+  assert.match(Mcp.resultText({ content: [{ type: 'text', text: 'x' + '😀'.repeat(15000) }] }), /😀\n\[cut off/u); // no half emoji at the cut
 });
 
 // A tiny MCP server: logs a non-JSON line first, answers in pages, echoes, hangs on "slow" until cancelled, dies on "crash".
@@ -1976,6 +1977,7 @@ const oauthWorld = (o = {}) => {
       } else {
         if (o.refreshGate) await o.refreshGate;
         if (o.refreshDown) throw new TypeError('fetch failed');
+        if (o.refreshStatus) return new Response('later', { status: o.refreshStatus });
         if (o.refuseRefresh || b.refresh_token !== 'r' + issued || b.resource !== (o.resource || base + '/mcp')) return json(400, { error: 'invalid_grant' });
       }
       issued++; seen.valid = 'a' + issued;
@@ -2031,6 +2033,13 @@ test('mcp sign-in: an expired or refused token is refreshed once; a refused refr
   await refused.hub.signIn('rh', refused.ways);
   refused.seen.valid = 'revoked'; await refused.hub.reload();
   assert.deepStrictEqual((await refused.hub.status()).map((s) => [s.state, s.signedIn]), [['auth', true]]);
+  for (const refreshStatus of [302, 429, 503]) { // the sign-in server is in trouble: an error to try again, not a lost sign-in
+    const down = oauthWorld({ refreshStatus });
+    await down.hub.signIn('rh', down.ways);
+    down.seen.valid = 'revoked'; await down.hub.reload();
+    assert.deepStrictEqual((await down.hub.status()).map((s) => [s.state, s.signedIn, s.error.includes('HTTP ' + refreshStatus)]), [['error', true, true]]);
+    await down.hub.closeAll();
+  }
   await w.hub.closeAll(); await refused.hub.closeAll();
 });
 
@@ -2160,7 +2169,7 @@ test('mcp attach_file: ids attach without asking; paths and URLs are approved fi
   answer = 'always';
   assert.match(await mcp.call('attach_file', '{"path":"/missing"}'), /Could not attach it: ENOENT/);
   assert.match(await mcp.call('attach_file', '{"url":"https://x.example/a"}'), /^Attached "r\.bin"/);
-  assert.match(await mcp.call('attach_file', '{"path":"/b"}'), /^Attached "r-2\.bin"/); // same name, other file
+  assert.match(await mcp.call('attach_file', '{"id":"","path":"/b"}'), /^Attached "r-2\.bin"/); // same name, other file
   assert.strictEqual(asked.length, 4); assert.deepStrictEqual(saved, []); // every path and URL is asked, even after "always", which is never saved
   assert.match(await mcp.call('attach_file', '{}'), /an "id", a "path" or a "url"/);
   for (let i = 0; i < 20; i++) await mcp.call('mcp__ed__echo', `{"t":"n${i}"}`);
@@ -2643,6 +2652,7 @@ test('previews: the kind each file gets, CSV rows, and PDF pages drawn with pdf-
     kind('e.md', 'text/markdown'), kind('f.txt', 'text/plain'), kind('g', 'application/json'), kind('h.py', 'text/x-python'), kind('i.png', 'image/png'), kind('j.zip', 'application/zip')],
   ['pdf', 'pdf', 'xlsx', 'pptx', 'csv', 'md', 'text', 'text', 'text', null, null]);
   assert.deepStrictEqual(Lib.csvRows('a,"b, c"\r\n"say ""hi""",2,\n"two\nlines",x'), { rows: [['a', 'b, c'], ['say "hi"', '2', ''], ['two\nlines', 'x']], more: false });
+  assert.deepStrictEqual(Lib.csvRows('55" screen,2\n5\'10","a, b", "c, d"').rows, [['55" screen', '2'], ['5\'10"', 'a, b', ' c, d']]); // a quote inside a cell is only a character
   assert.deepStrictEqual(Lib.csvRows('a\nb\nc\n', 2), { rows: [['a'], ['b']], more: true });
   assert.deepStrictEqual(Lib.csvRows('a\nb\n', 2), { rows: [['a'], ['b']], more: false });
   const pdf = await Make.makeFile({ name: 'long', format: 'pdf', content: Array.from({ length: 120 }, (_, i) => `Paragraph ${i + 1}.`).join('\n\n') }, makeLoad);

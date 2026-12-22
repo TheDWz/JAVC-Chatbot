@@ -60,7 +60,7 @@ The page calls `stopChat`, which aborts the `AbortController` for the running re
 
 - `regenerate(m)` cuts `chat.messages` back to just before the target reply and calls `generate(base)`; the new reply is added as another version with `Lib.addVersion`. On failure, error or Stop, the previous messages and summary come back.
 - Editing a message uses `Lib.editUser` + `Lib.addVersion` and keeps the messages after it. A user version stores only the typed text; attachments are stored once on the message. Editing an assistant reply keeps its `attachments` (a version key).
-- `versionNav` (`‹ 2/3 ›`) switches versions with `Lib.showVersion`; switching changes only that message.
+- `versionNav` (`‹ 2/3 ›`) switches versions with `Lib.showVersion`; switching changes only that message. The chat is redrawn (`rerender`), and edit boxes open on other messages open again with their text.
 - A summary that covers an edited message is dropped.
 
 ## Summaries and the context limit
@@ -73,7 +73,7 @@ The page calls `stopChat`, which aborts the `AbortController` for the running re
 
 ## Attachments
 
-`attach` takes up to 5 files per message. It reads one batch at a time, so the limit also counts files still being read, and Send waits for them. Images are scaled so the long side is at most 2048 px (`Lib.fitSize`). Text files are inlined up to 200,000 characters. PDFs go through `window.api.extractPdf` (25 MB limit); text is extracted on the device with `pdf-parse`.
+`attach` takes up to 5 files per message. It reads one batch at a time, so the limit also counts files still being read, and Send waits for them. When a message fails, its files come back next to any added meanwhile; that can be more than 5, and Send then asks for some to be removed. Images are scaled so the long side is at most 2048 px (`Lib.fitSize`). Text files are inlined up to 200,000 characters. PDFs go through `window.api.extractPdf` (25 MB limit); text is extracted on the device with `pdf-parse`.
 
 Files the **model** attaches to a reply (MCP `attach_file`, see [mcp.md](mcp.md)) come back as `files` on the reply; the host saves them (`chats.keepFiles`) and `generate` puts them on the message as `attachments: [{name, mime, size, ref}]`, display-only like `reasoning` and `stats`, never sent to the model. Editing a reply keeps its attachments (they're one of the version keys, `Lib.VKEYS`); they show as chips and thumbnails (see [rich-replies.md](rich-replies.md) for the ones its HTML loads).
 
