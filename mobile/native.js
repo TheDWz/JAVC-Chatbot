@@ -22,8 +22,8 @@ function makeNativeFetch(plugin) {
     try { if (ev.type === 'end') r.controller.close(); else r.controller.error(new TypeError(ev.message || 'Network error')); } catch {}
   });
 
-  /** Starts the request; resolves once the status and headers arrive, and aborts through `opts.signal` like fetch. */
-  return async function nativeFetch(url, /** @type {{signal?: AbortSignal, method?: string, headers?: HeadersInit, body?: (string|null)}} */ opts = {}) {
+  /** Starts the request; resolves once the status and headers arrive, and aborts through `opts.signal` like fetch. `silence` is how many ms the server may send nothing (Node's fetch waits 5 minutes). */
+  return async function nativeFetch(url, /** @type {{signal?: AbortSignal, silence?: number, method?: string, headers?: HeadersInit, body?: (string|null)}} */ opts = {}) {
     await listening;
     const signal = opts.signal;
     if (signal?.aborted) throw abortError();
@@ -45,7 +45,7 @@ function makeNativeFetch(plugin) {
     let head;
     try {
       head = await Promise.race([
-        plugin.httpStart({ id, url: String(url), method: opts.method || 'GET', headers: Object.fromEntries(new Headers(opts.headers ?? {})), body: opts.body ?? null }), // plain object: a Headers instance (the Anthropic SDK sends one) crosses the bridge as {}
+        plugin.httpStart({ id, url: String(url), method: opts.method || 'GET', headers: Object.fromEntries(new Headers(opts.headers ?? {})), body: opts.body ?? null, silence: opts.silence ?? 300_000 }), // plain object: a Headers instance (the Anthropic SDK sends one) crosses the bridge as {}
         abortedStart,
       ]);
     } catch (e) {

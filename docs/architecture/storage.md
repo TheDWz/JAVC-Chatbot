@@ -32,7 +32,7 @@ The app used to be called "chatbot". `migrateLegacy` (`disk.js`, called at start
 ## `settings.json` (version 2)
 
 ```
-{ version: 2, activeId, effort,
+{ version: 2, pruned: true, activeId, effort,
   profiles: [{ id, name, endpoint, model, format, meta, noTools, ctx, noFilesFor /* models that turned create_file down */, keyEnc | keyPlain }],
   personas: [{ id, name, user, bot, prompt, summarizer? }],   // 'default' always exists
   personaId, render: { markdown, html, css, js }, theme: { id, a1?, a2?, gradient },   // a1/a2 only for id 'custom'
@@ -43,14 +43,14 @@ The app used to be called "chatbot". `migrateLegacy` (`disk.js`, called at start
 ```
 
 - **Theme.** `Lib.cleanTheme` keeps a preset id (`indigo` is the default) or `custom` with two `#rrggbb` colors, plus `gradient` (true only when exactly `true`). With `gradient` off the page sets `--a2` to `--a1`, so every gradient paints one color. A saved `aurora` theme with no `gradient` key dates from before the switch, when Aurora was the default; `finishState` moves it to the default once, and picking Aurora again saves `gradient` so it sticks.
-- **Templates** (NanoGPT, OpenRouter, Venice, OpenAI, Anthropic, Gemini, Grok (xAI), Mistral, NVIDIA NIM) are not profiles. They only prefill the New profile dialog. `migrate` drops only the original four (NanoGPT, OpenRouter, Venice, OpenAI) that an earlier version pre-created as keyless profiles.
+- **Templates** (NanoGPT, OpenRouter, Venice, OpenAI, Anthropic, Gemini, Grok (xAI), Mistral, NVIDIA NIM) are not profiles. They only prefill the New profile dialog. `migrate` drops only the original four (NanoGPT, OpenRouter, Venice, OpenAI) that an earlier version pre-created as keyless profiles, and only once: the file then says `pruned: true`, so a profile whose key is cleared later stays.
 - **`profiles.js`** is pure: `migrate` (old single-endpoint files and the old `rich` switch become v2), `known` (does this version understand a parsed file), `upsert`, `remove`, `publicView`, `cleanSummarizer`, `cleanContextLimit`, `cleanFiles`. `upsert` makes a *new* profile active but never switches the active profile when editing another one.
 - **`publicView`** is what the page gets: no keys, only `hasKey`; MCP shows `names`, `allow` and `autoApprove`; `files` as stored; each profile's `noFilesFor`.
 - **`store.js`** is `makeStore({io, crypto})`. Every operation goes through one promise queue (`serial`), so two quick changes can't both read the same old file. Key methods: `get`, `load` (flat view of one profile for a request), `patch` (global settings including `files`, plus `model`/`meta`/`noTools`/`ctx`/`noFilesFor` on the active profile; never creates a profile), `saveProfile` (endpoint must be http(s)), `savePersona`, `deletePersona` (not Default), `activate`, `saveSearch`, `saveMcp`, `mcpServers`, `mcpForReply`, `mcpAutoApprove`, `filesForReply` (`{ask, keepDays}`), `allowCreate`, `mcpTokens`/`saveMcpTokens`, `allowMcpTool`, `takeNotice`.
 - **Key fields.** A save with no `key` field keeps the stored key; `key: ''` clears it. When `crypto.available()` is false, keys are kept as `keyPlain` in the private file and upgraded to `keyEnc` the next time a keyring is available. `keyOf` throws a clear message if a keyring can't decrypt.
 - **Encrypted extras.** The search key, the pasted MCP config (it often holds tokens) and each server's OAuth tokens are stored with the same `keyEnc`/`keyPlain` scheme.
 - **Damaged files.** If `settings.json` doesn't parse, or `profiles.known` rejects it (not an object, an array, a v2 file without a profile list, a newer version), `quarantine` renames it to `settings.json.bad`, then `.bad-2`, `.bad-3`... and sets a one-time notice. A read error propagates and leaves the file alone. A missing file is never written back, so a first run leaves nothing on disk until something is saved.
-- **Changing a server** in the MCP config drops its "Always allow" tools and its sign-in.
+- **Changing a server** in the MCP config drops its "Always allow" tools and its sign-in. `allowMcpTool` also takes the entry the user was asked about, and saves nothing if the server has changed since.
 
 ## Chat encryption (`seal.js`)
 

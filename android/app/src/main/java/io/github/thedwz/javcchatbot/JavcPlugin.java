@@ -72,7 +72,8 @@ public class JavcPlugin extends Plugin {
 
     /**
      * Starts an HTTP request on its own thread. The call resolves with {status, headers} once they arrive; the body then
-     * follows as "http" events ({id, type: data|end|error}), data as base64. Options: id, url, method, headers, body (text).
+     * follows as "http" events ({id, type: data|end|error}), data as base64. Options: id, url, method, headers, body (text),
+     * silence (ms the server may send nothing).
      * A redirect is handed back like any other answer; net.js follows it.
      */
     @PluginMethod
@@ -82,6 +83,7 @@ public class JavcPlugin extends Plugin {
         final String method = call.getString("method", "GET");
         final JSObject headers = call.getObject("headers", new JSObject());
         final String body = call.getString("body");
+        final int silence = call.getInt("silence", 300_000);
         if (id == null || url == null) {
             call.reject("Missing request id or URL");
             return;
@@ -99,7 +101,7 @@ public class JavcPlugin extends Plugin {
                 requests.put(id, conn);
                 if (stopped.contains(id)) throw new IOException("Stopped");
                 conn.setConnectTimeout(30_000);
-                conn.setReadTimeout(300_000); // the same 5 minutes Node's fetch waits on the desktop
+                conn.setReadTimeout(silence);
                 conn.setUseCaches(false);
                 conn.setInstanceFollowRedirects(false); // net.js follows them
                 conn.setRequestMethod(method);

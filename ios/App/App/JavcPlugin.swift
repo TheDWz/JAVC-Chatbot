@@ -38,7 +38,8 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
     // ---- HTTP: resolves with {status, headers} as soon as they arrive, then streams the body as "http" events ----
 
     /// Starts an HTTP request. The call resolves with {status, headers} once they arrive; the body then follows as "http"
-    /// events ({id, type: data|end|error}), data as base64. Options: id, url, method, headers, body (text).
+    /// events ({id, type: data|end|error}), data as base64. Options: id, url, method, headers, body (text),
+    /// silence (ms the server may send nothing).
     /// A redirect is handed back like any other answer; net.js follows it.
     @objc func httpStart(_ call: CAPPluginCall) {
         guard let id = call.getString("id"), let raw = call.getString("url"), let url = URL(string: raw) else {
@@ -50,6 +51,7 @@ public class JavcPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         var req = URLRequest(url: url)
+        req.timeoutInterval = Double(call.getInt("silence", 300_000)) / 1000
         req.httpMethod = call.getString("method", "GET")
         for (k, v) in call.getObject("headers", [:]) {
             if let v = v as? String { req.setValue(v, forHTTPHeaderField: k) }
@@ -383,7 +385,7 @@ private final class HttpRequests: NSObject, URLSessionDataDelegate {
     private var tasks: [String: URLSessionDataTask] = [:]
     private lazy var session: URLSession = {
         let c = URLSessionConfiguration.ephemeral // no cache, cookies or credentials kept between requests
-        c.timeoutIntervalForRequest = 300 // the same 5 minutes Node's fetch waits on the desktop
+        c.timeoutIntervalForRequest = 1800 // the longest any request asks for (mcp.js SILENCE); each sets its own
         c.timeoutIntervalForResource = 7 * 24 * 3600
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false

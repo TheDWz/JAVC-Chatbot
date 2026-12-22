@@ -553,6 +553,16 @@ test('profiles: v2 files drop seeded template profiles that never got a key, kee
   assert.strictEqual(profiles.migrate({ version: 2, activeId: 'x', profiles: [seed('openai')] }).activeId, ''); // nothing left
 });
 
+test('store: the keyless template profiles are dropped once; a profile whose key is cleared later stays', async () => {
+  const { dir, file, store } = tmpStore();
+  const seed = (id, extra = {}) => ({ id, name: id, endpoint: 'https://x/' + id, model: '', format: 'auto', meta: false, ...extra });
+  fs.writeFileSync(file, JSON.stringify({ version: 2, activeId: 'openai', profiles: [seed('openai', { keyPlain: 'k' }), seed('venice')] }));
+  assert.deepStrictEqual((await store.get()).profiles.map((p) => p.id), ['openai']);
+  await store.saveProfile({ id: 'openai', endpoint: 'https://x/openai', key: '' });
+  assert.deepStrictEqual((await store.get()).profiles.map((p) => p.id), ['openai']);
+  fs.rmSync(dir, { recursive: true });
+});
+
 test('profiles: upsert creates, updates, sets/keeps/clears keys, and activates', () => {
   let st = profiles.upsert(profiles.migrate(null), { name: 'Mine', endpoint: 'http://a/v1', keyPlain: 'k1' });
   const id = st.activeId; assert.ok(id); assert.strictEqual(st.profiles.length, 1);
@@ -1547,11 +1557,13 @@ function on(m) {
   if (m.method === 'initialize' && process.env.BIG) return process.stdout.write('x'.repeat(33 * 1024 * 1024)); // no line break, ever
   if (m.method === 'initialize') return out({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: process.env.PV || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' } } });
   if (m.method === 'notifications/cancelled') return cancelled.push(m.params.requestId);
+  if (m.method === 'tools/list' && process.env.NO_TOOLS) return out({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Method not found' } });
   if (m.method === 'tools/list') return out({ jsonrpc: '2.0', id: m.id, result: m.params?.cursor
     ? { tools: [{ name: 'slow', inputSchema: { type: 'object' } }, { name: 'crash', inputSchema: { type: 'object' } }] }
     : { tools: [{ name: 'echo', description: 'Echo', inputSchema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', properties: { t: { type: 'string' } } } }], nextCursor: 'p2' } });
   if (m.method === 'tools/call') {
     if (m.params.name === 'echo') return out({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'echo:' + m.params.arguments.t + ' cancelled:' + cancelled.join(',') }] } });
+    if (m.params.name === 'crash' && process.env.HELPER) require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: ['ignore', 'inherit', 'inherit'] }); // outlives us, holding our stdout
     if (m.params.name === 'crash') { process.stderr.write('Traceback: boom\\n'); process.exit(3); }
     return; // slow: never answers
   }
@@ -1702,6 +1714,36 @@ test('chatStream with MCP tools: a failing tool becomes tool text, and Stop duri
   await assert.rejects(chatStream('http://x', 'k', 'm', [], {}, () => {}, searchFetch([call], linkupOk([])), ctl.signal, undefined, hanging), /Stopped/);
 });
 
+test('mcp hub: a server without tools is fine, a crash is noticed while a helper keeps its output open, and closeAll is final', async () => {
+  const hub = Mcp.makeHub({ spawn: nodeSpawn });
+  hub.configure({ none: testServer({ NO_TOOLS: '1' }), ed: testServer({ HELPER: '1' }) });
+  try {
+    assert.deepStrictEqual((await hub.status()).map((s) => [s.name, s.state, s.tools, s.error]), [['none', 'ok', 0, ''], ['ed', 'ok', 3, '']]);
+    const set = await hub.tools(), t0 = Date.now();
+    assert.deepStrictEqual(set.failed, []);
+    await assert.rejects(set.run('mcp__ed__crash', {}), /exit code 3[\s\S]*Traceback: boom/);
+    assert.ok(Date.now() - t0 < 3000, 'noticed before the helper ended');
+  } finally { await hub.closeAll(); }
+  assert.match((await hub.status())[0].error, /closing/); // a reply still running can't start servers again while the app quits
+});
+
+test('mcp hub: a server that ignores SIGTERM is killed even when the wrapper that started it is gone', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
+  const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-')), 'pid');
+  const spawn = (cmd, args, env) => { // as main.js does: its own process group
+    const child = childProcess.spawn(cmd, args, { env: { ...process.env, ...env }, detached: true });
+    child.kill = (sig) => { try { process.kill(-child.pid, sig); return true; } catch { return false; } };
+    return child;
+  };
+  const code = `process.on('SIGTERM', () => {}); setInterval(() => {}, 1e6); require('fs').writeFileSync(${JSON.stringify(pidFile)}, '' + process.pid);` + MCP_SERVER.replace("process.stdin.on('end', () => process.exit(0));", '');
+  const hub = Mcp.makeHub({ spawn });
+  hub.configure({ ed: { type: 'stdio', command: '/bin/sh', args: ['-c', '"$0" -e "$1"; exit 0', process.execPath, code], env: {} } });
+  assert.strictEqual((await hub.status())[0].state, 'ok');
+  const pid = +fs.readFileSync(pidFile, 'utf8');
+  await hub.closeAll(); await new Promise((r) => setTimeout(r, 100));
+  assert.throws(() => process.kill(pid, 0), /ESRCH/);
+  fs.rmSync(path.dirname(pidFile), { recursive: true });
+});
+
 test('mcp settings: off by default, config encrypted and never exposed, bad pastes refused, changed servers lose "Always allow"', async () => {
   const { dir, file, store } = tmpStore();
   assert.deepStrictEqual((await store.get()).mcp, { enabled: false, autoApprove: false, hasConfig: false, servers: [], allow: {} });
@@ -1717,12 +1759,15 @@ test('mcp settings: off by default, config encrypted and never exposed, bad past
   assert.ok(!fs.readFileSync(file, 'utf8').includes('secret-tok'));
   assert.strictEqual(await store.mcpConfig(), cfg);
   assert.deepStrictEqual(Object.keys(await store.mcpServers()), ['ed', 'rh']);
-  await store.allowMcpTool('ed', 'echo'); await store.allowMcpTool('rh', 'quote'); await store.allowMcpTool('ghost', 'x');
+  const was = await store.mcpServers();
+  await store.allowMcpTool('ed', 'echo', was.ed); await store.allowMcpTool('rh', 'quote', was.rh); await store.allowMcpTool('ghost', 'x', undefined);
   assert.deepStrictEqual((await store.get()).mcp.allow, { ed: ['echo'], rh: ['quote'] });
   await assert.rejects(store.saveMcp({ config: '{"mcpServers": {"x": {"type": "sse", "url": "https://x"}}}' }), /SSE/);
   assert.strictEqual(await store.mcpConfig(), cfg); // nothing saved
   v = await store.saveMcp({ config: JSON.stringify({ mcpServers: { ed: { command: 'npx', args: ['other'] }, rh: { url: 'https://x.example/mcp' } } }) });
   assert.deepStrictEqual(v.mcp.allow, { rh: ['quote'] }); // ed now runs something else
+  await store.allowMcpTool('ed', 'echo', was.ed); // answered after the change, for the ed there was before it
+  assert.deepStrictEqual((await store.get()).mcp.allow, { rh: ['quote'] });
   await store.saveMcp({ enabled: false });
   assert.deepStrictEqual(await store.mcpServers(), {});
   v = await store.saveMcp({ config: '' });
@@ -1743,10 +1788,10 @@ test('mcp hub: Stop while a server is still starting ends the wait at once; the 
 
 // A fake Streamable HTTP MCP server, as a fetch: sessions, JSON and event-stream answers, a ping from the server, an expiring session.
 const mcpHttp = (opts = {}) => {
-  const log = [], state = { session: 0, expireNext: false };
+  const log = [], asked = [], state = { session: 0, expireNext: false, gets: 0 };
   const reply = (status, body, headers = {}) => new Response(body, { status, headers });
   const f = async (url, o) => {
-    const h = o.headers || {}; log.push({ method: o.method, headers: h, body: o.body ? JSON.parse(o.body) : null });
+    const h = o.headers || {}; if (o.method !== 'DELETE') asked.push(o); log.push({ method: o.method, headers: h, body: o.body ? JSON.parse(o.body) : null });
     if (opts.auth) return reply(401, 'authentication required', { 'www-authenticate': 'Bearer resource_metadata="https://x.example/.well-known/oauth-protected-resource/mcp"' });
     if (o.method === 'DELETE') return reply(200, '');
     const m = o.body ? JSON.parse(o.body) : {};
@@ -1765,6 +1810,10 @@ const mcpHttp = (opts = {}) => {
     const answer = (id) => `data: ${JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'resumed' }] } })}\n\n`;
     if (opts.drop === 'silent') return sseRes(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 'srv1', method: 'ping' })}\n\n`, true); // closes, nothing to resume from
     if (opts.drop === 'resume' || opts.drop === 'reset') { // a priming event with an id and retry, then the connection closes (or drops); the answer comes on the GET
+      if (o.method === 'GET' && state.gets++ < (opts.polls || 0)) {
+        if (opts.down || (opts.flaky && state.gets === 3)) throw new TypeError('fetch failed');
+        return opts.flaky && state.gets === 6 ? reply(503, 'busy') : sseRes(': still working\n\n', true);
+      }
       if (o.method === 'GET') { state.resumedFrom = h['Last-Event-ID']; return sseRes('id: e2\n' + answer(state.pendingId), true); }
       state.pendingId = m.id;
       if (opts.drop === 'resume') return sseRes('id: e1\nretry: 5\ndata: \n\n', true);
@@ -1778,7 +1827,7 @@ const mcpHttp = (opts = {}) => {
       c.enqueue(enc.encode(`data: {"jsonrpc":"2.0","id":${m.id},\ndata: "result":{"content":[{"type":"text","text":"AAPL ${m.params.arguments.n}"}]}}\n\n`));
     } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  return { f, log, state };
+  return { f, log, asked, state };
 };
 const remote = { rh: { type: 'http', url: 'https://x.example/mcp', headers: { 'X-Key': 'k' } } };
 
@@ -1850,6 +1899,14 @@ test('mcp http: a stream closed before the answer is resumed from its last event
   assert.strictEqual(resume.state.resumedFrom, 'e1');
   const get = resume.log.find((e) => e.method === 'GET');
   assert.strictEqual(get.headers.Accept, 'text/event-stream'); assert.strictEqual(get.headers['Mcp-Session-Id'], 's1');
+  assert.ok(resume.asked.every((o) => o.silence === 1800000)); // a slow tool may be quiet for half an hour
+  // a server that closes the stream every few seconds while it works, and fails a resume now and then, is waited for
+  const polls = mcpHttp({ drop: 'resume', polls: 8, flaky: true }), patient = Mcp.makeHub({ fetchFn: polls.f });
+  patient.configure(remote);
+  assert.strictEqual(await (await patient.tools()).run('mcp__rh__quote', { n: 1 }), 'resumed');
+  const gone = Mcp.makeHub({ fetchFn: mcpHttp({ drop: 'resume', polls: 1e9, down: true }).f });
+  gone.configure(remote);
+  await assert.rejects((await gone.tools()).run('mcp__rh__quote', { n: 1 }), /Couldn't reach x\.example: fetch failed/);
   const silent = Mcp.makeHub({ fetchFn: mcpHttp({ drop: 'silent' }).f });
   silent.configure(remote);
   await assert.rejects((await silent.tools()).run('mcp__rh__quote', { n: 1 }), /closed the stream without answering/);
@@ -2553,7 +2610,7 @@ test('mcp settings: add and remove one server (the /mcp commands) keep the other
   const { store } = tmpStore(), names = async () => Object.keys(await store.mcpServers());
   const blender = { command: 'uvx', args: ['blender-mcp'], env: {} }, remote = { type: 'http', url: 'https://x.example/mcp', headers: {} };
   await store.saveMcp({ add: { name: 'b', entry: blender }, enabled: true });
-  await store.allowMcpTool('b', 'run'); await store.saveMcpTokens('b', { access_token: 't' });
+  await store.allowMcpTool('b', 'run', (await store.mcpServers()).b); await store.saveMcpTokens('b', { access_token: 't' });
   await Promise.all([store.saveMcp({ add: { name: 'r', entry: remote } }), store.saveMcp({ add: { name: '__proto__', entry: remote } })]); // two at once: neither is lost
   assert.deepStrictEqual(await names(), ['b', 'r', '__proto__']);
   assert.deepStrictEqual((await store.get()).mcp.allow, { b: ['run'] }); assert.ok(await store.mcpTokens('b'));

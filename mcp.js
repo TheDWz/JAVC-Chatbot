@@ -103,7 +103,7 @@ function rpc(send) {
         if (m.id !== undefined) post(m.method === 'ping' ? { jsonrpc: '2.0', id: m.id, result: {} } : { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Method not found' } }).catch(() => {});
         return;
       }
-      if (m.error) settle(m.id, (p) => p.reject(new Error(m.error.message || `Error ${m.error.code}`)));
+      if (m.error) settle(m.id, (p) => p.reject(Object.assign(new Error(m.error.message || `Error ${m.error.code}`), { code: m.error.code })));
       else settle(m.id, (p) => p.resolve(m.result));
     },
     fail(err) { dead ||= err; for (const id of [...pending.keys()]) settle(id, (p) => p.reject(dead)); },
@@ -148,17 +148,20 @@ async function stdioTransport(spawn, entry, onMessage, onDead) {
   });
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (d) => { err = (err + d).slice(-4000); });
-  child.stdin.on('error', () => {}); // EPIPE once it died; 'close' below reports it
+  child.stdin.on('error', () => {}); // EPIPE once it died; reported below
   child.on('error', (e) => onDead(new Error(e.code === 'ENOENT' ? `"${entry.command}" wasn't found. Is it installed?` : e.message)));
-  child.on('close', (code, sig) => onDead(new Error(`The server stopped (${sig || 'exit code ' + code})${err.trim() ? ':\n' + lastLines(err) : ''}`)));
-  const waitExit = (ms) => new Promise((r) => { const t = setTimeout(() => r(false), ms); exit.then(() => { clearTimeout(t); r(true); }); });
+  const stopped = (code, sig) => onDead(new Error(`The server stopped (${sig || 'exit code ' + code})${err.trim() ? ':\n' + lastLines(err) : ''}`));
+  const closed = new Promise((/** @type {(v?: unknown) => void} */ r) => child.once('close', (code, sig) => { stopped(code, sig); r(); }));
+  // 'close' waits for the output to end, which a helper the server started can hold open: half a second for the last lines is enough
+  child.once('exit', (code, sig) => { const t = setTimeout(() => stopped(code, sig), 500); closed.then(() => clearTimeout(t)); });
+  const within = (p, ms) => new Promise((r) => { const t = setTimeout(() => r(false), ms); p.then(() => { clearTimeout(t); r(true); }); });
   /** The spec's order: close stdin (which also reaches a server that npx/uvx started), then SIGTERM, then SIGKILL. */
   async function close() {
     if (exited || child.pid === undefined) return; // no pid: it never started
     try { child.stdin.end(); } catch {}
-    if (await waitExit(2000)) return;
+    if (await within(exit, 2000)) return;
     child.kill('SIGTERM');
-    if (!(await waitExit(2000))) child.kill('SIGKILL');
+    if (!(await within(closed, 2000))) child.kill('SIGKILL'); // not just 'exit': a wrapper (sh, npx) can go while its server stays
   }
   return { send: (m) => { child.stdin.write(JSON.stringify(m) + '\n'); }, close };
 }
@@ -212,6 +215,8 @@ const authHint = (res) => {
   return { resourceMetadata: /resource_metadata="([^"]+)"/.exec(h)?.[1] || '', scope: /scope="([^"]+)"/.exec(h)?.[1] || '' };
 };
 
+const SILENCE = 30 * 60_000; // how long a tool call may go without a word from the server
+
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   const stop = () => { clearTimeout(t); reject(new Error('Stopped')); };
   const t = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve(undefined); }, ms);
@@ -241,8 +246,8 @@ function httpTransport(entry, fetchFn, onMessage, onDead, token) {
   };
   const drain = (res) => { res.body?.cancel().catch(() => {}); };
   const dead = (e) => { onDead(e); return e; };
-  /** fetch, stopped by `signal` or close(). */
-  const req = (opts, signal) => reach(fetchFn, entry.url, { ...opts, signal: signal ? AbortSignal.any([signal, life.signal]) : life.signal });
+  /** fetch, stopped by `signal` or close(). `silence` asks for a longer read timeout than fetch's 5 minutes, since a tool may work that long without sending anything. */
+  const req = (opts, signal) => reach(fetchFn, entry.url, { ...opts, silence: SILENCE, signal: signal ? AbortSignal.any([signal, life.signal]) : life.signal });
   return {
     setVersion(v) { proto = v; },
     async send(m, signal) {
@@ -260,12 +265,21 @@ function httpTransport(entry, fetchFn, onMessage, onDead, token) {
       if (m.method === undefined || m.id === undefined) { drain(res); return; } // a notification or our answer: 202, no body
       if ((res.headers.get('content-type') || '').includes('text/event-stream')) {
         let r = await readSse(res.body, onMessage, m.id);
-        // The server may close the stream (or the connection may drop) before the answer; resume from the last event id after `retry` ms
-        for (let tries = 0; !r.answered && r.lastId && !signal?.aborted && !life.signal.aborted && tries < 5; tries++) {
-          await sleep(Math.min(r.retry ?? 1000, 30000), signal);
-          const g = await req({ method: 'GET', headers: { ...headers(), Accept: 'text/event-stream', 'Last-Event-ID': r.lastId } }, signal);
+        // The server may close the stream (or the connection may drop) before the answer; resume from the last event id after `retry` ms.
+        // Some close it every few seconds while a tool works, so only failed resumes in a row count, and SILENCE without anything new.
+        let heard = Date.now();
+        const onNews = (x) => { heard = Date.now(); onMessage(x); };
+        for (let failed = 0; !r.answered && r.lastId && !signal?.aborted && !life.signal.aborted && failed < 5 && Date.now() - heard < SILENCE;) {
+          await sleep(Math.min(Math.max(r.retry ?? 1000, 100), 30000), signal);
+          if (token) bearer = await token.get(); // a long call can outlast its token
+          let g;
+          try { g = await req({ method: 'GET', headers: { ...headers(), Accept: 'text/event-stream', 'Last-Event-ID': r.lastId } }, signal); }
+          catch (e) { failed++; r.error = e.cause || e; continue; }
+          if (g.status >= 500) { failed++; r.error = new Error(`HTTP ${g.status}`); drain(g); continue; }
           if (!g.ok || !(g.headers.get('content-type') || '').includes('text/event-stream')) { drain(g); break; }
-          const next = await readSse(g.body, onMessage, m.id);
+          failed = 0;
+          const next = await readSse(g.body, onNews, m.id);
+          if (next.lastId && next.lastId !== r.lastId) heard = Date.now();
           r = { answered: next.answered, lastId: next.lastId || r.lastId, retry: next.retry ?? r.retry, error: next.error };
         }
         if (r.answered) return;
@@ -448,7 +462,9 @@ async function listTools(conn, signal) {
   const tools = [];
   let cursor;
   for (let page = 0; page < 50; page++) {
-    const res = await conn.request('tools/list', cursor ? { cursor } : {}, signal, LIST_MS);
+    let res;
+    try { res = await conn.request('tools/list', cursor ? { cursor } : {}, signal, LIST_MS); }
+    catch (e) { if (e.code === -32601) break; throw e; } // "method not found": a server of resources or prompts only has no tools, which is no error
     tools.push(...(Array.isArray(res?.tools) ? res.tools.filter((t) => t && typeof t.name === 'string') : []));
     if (!(cursor = res?.nextCursor)) break;
   }
@@ -571,6 +587,7 @@ function makeHub({ spawn, fetchFn = (url, opts) => fetch(url, opts), auth }) {
     },
     refresh: async () => !!(await refresh(name)),
   });
+  let closing = false;
   const conns = new Map(); // name -> {key, conn: Promise<{conn, tools}>, stop: () => Promise<void>}
 
   /** Stops a server, even one still starting (its transport is closed right away, or as soon as it exists). */
@@ -584,6 +601,7 @@ function makeHub({ spawn, fetchFn = (url, opts) => fetch(url, opts), auth }) {
     const entry = servers[name], key = JSON.stringify(entry);
     let c = conns.get(name);
     if (!c || c.key !== key) {
+      if (closing) return Promise.reject(new Error('The app is closing.'));
       if (c) drop(name);
       let transport = null, stopped = false, mine = null;
       const started = (t) => { transport = t; if (stopped) t.close(); };
@@ -659,8 +677,8 @@ function makeHub({ spawn, fetchFn = (url, opts) => fetch(url, opts), auth }) {
         },
       };
     },
-    /** Stops every server. */
-    async closeAll() { await Promise.all([...conns.keys()].map(drop)); },
+    /** Stops every server, for good: the app is quitting. */
+    async closeAll() { closing = true; await Promise.all([...conns.keys()].map(drop)); },
     /**
      * Signs in to url server `name` (see signIn for `ways`), saves the tokens and reconnects it.
      * @param {string} name
@@ -816,7 +834,7 @@ const NO_TOOLS = { defs: [], has: () => false, label: () => '', info: () => null
  * `autoApprove` is on); "Always allow" is saved (for create_file, as `files.ask = false`). Servers that don't start, and a config that
  * can't be read (a locked keyring), become notes in the reply instead of failing it.
  * @param {ReturnType<typeof makeHub>} hub
- * @param {{mcpForReply: () => Promise<{servers: object, allow: Record<string, string[]>}>, mcpAutoApprove: () => Promise<boolean>, allowMcpTool: (server: string, tool: string) => Promise<unknown>,
+ * @param {{mcpForReply: () => Promise<{servers: object, allow: Record<string, string[]>}>, mcpAutoApprove: () => Promise<boolean>, allowMcpTool: (server: string, tool: string, entry: object) => Promise<unknown>,
  *   filesForReply?: () => Promise<{ask: boolean}>, allowCreate?: () => Promise<unknown>}} store `filesForReply` and `allowCreate` are needed with `make`.
  * @param {{approve: (info: {server: string, tool: string, args: object}) => Promise<string>, onDelta: (d: object) => void, signal?: AbortSignal,
  *   readFile?: Parameters<typeof gated>[1]['readFile'], mcp?: boolean, make?: (args: object) => Promise<{name: string, mime: string, data: string, size: number}>, maxFile?: number}} reply
@@ -844,10 +862,10 @@ async function replyTools(hub, store, { approve, onDelta, signal, readFile, mcp 
       if (await store.mcpAutoApprove()) return 'once'; // Settings → Advanced: tool calls, attach_file paths/URLs and create_file run unasked
       const a = await approve(info);
       if (a === 'always' && info.create) { await store.allowCreate(); ask = false; } // Settings → Tools turns asking back on
-      else if (a === 'always' && !info.app) { await store.allowMcpTool(info.server, info.tool); (allow[info.server] ||= []).push(info.tool); } // counts for the rest of this reply too
+      else if (a === 'always' && !info.app) { await store.allowMcpTool(info.server, info.tool, cfg?.servers[info.server]); (allow[info.server] ||= []).push(info.tool); } // counts for the rest of this reply too
       return a;
     },
   });
 }
 
-module.exports = { parseConfig, makeHub, gated, replyTools, resultText, toolNames, signIn, fetchFile, fileFrom, cleanName, DECLINED, FILE_MAX };
+module.exports = { parseConfig, makeHub, gated, replyTools, resultText, toolNames, signIn, fetchFile, fileFrom, cleanName, DECLINED, FILE_MAX, SILENCE };
