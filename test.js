@@ -878,6 +878,7 @@ test('Lib.splitRich: raw HTML blocks go to the sandbox, inline tags and fenced c
   assert.ok(b[0].html.includes('<script>') && b[1].text.trim() === 'done');
   assert.deepStrictEqual(kinds('```html\n<div>shown as code</div>\n```\n'), ['md']);
   assert.deepStrictEqual(kinds('~~~\n<script>x</script>\n~~~\n\n<div>live</div>'), ['md', 'html']);
+  assert.deepStrictEqual(kinds('```npm i``` installs it.\n\n<div>live</div>'), ['md', 'html']); // inline code at the start of a line opens no fence
   assert.deepStrictEqual(kinds('    <div>indented code</div>'), ['md']);
   assert.deepStrictEqual(kinds('text\n<div>never closed\nmore'), ['md', 'html']); // unclosed: runs to the end
   assert.deepStrictEqual(kinds('<svg width=10><circle r=1 /></svg>\n\ntail'), ['html', 'md']);
@@ -957,7 +958,7 @@ test('Lib.richDoc: the color and scheme can never break out of the page head', a
   assert.match((await Lib.richDoc('x', '#fff', 'light')).doc, /content="light"/);
 });
 
-test('Lib.richDoc: with CSS or JavaScript off, the CSP allows only the page\'s own style and resize script, by hash', async () => {
+test('Lib.richDoc: with CSS or JavaScript off, the CSP allows only the page\'s own style and script, by hash', async () => {
   const hash = (s) => `'sha256-${require('node:crypto').createHash('sha256').update(s).digest('base64')}'`;
   const { doc, csp } = await Lib.richDoc('<p>x</p>', '#fff', 'dark', { css: false, js: false });
   const style = /<style>(.*?)<\/style>/.exec(doc)[1], script = /<script>(.*?)<\/script>/s.exec(doc)[1];
@@ -1230,6 +1231,38 @@ test('web search: streamed tool call runs one Linkup search, then the model answ
   assert.strictEqual(tool.role, 'tool'); assert.strictEqual(tool.tool_call_id, 'c1');
   assert.match(tool.content, /Meteo\nhttps:\/\/m\.example\nSunny, 21C/); assert.ok(!tool.content.includes('pic')); // image results are left out
   assert.ok(deltas.some((d) => d.reasoning.startsWith('Searching the web')));
+});
+
+test('chatStream: a reply cut off at the length limit runs no tool calls and says so, streamed and as JSON', async () => {
+  const at = (sent) => sent.replace('data: [DONE]', 'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] }) + '\n\ndata: [DONE]');
+  const cutCall = at(frames([{ content: 'Let me look' }, { tool_calls: [{ index: 0, id: 'c', function: { name: 'web_search', arguments: '{"query":"par' } }] }]));
+  const hits = [], out = await chatStream('http://x', 'k', 'm', [], {}, () => {}, searchFetch([cutCall], linkupOk([]), [], hits), undefined, { key: 'lk' });
+  assert.deepStrictEqual([out.content, out.error, hits.length], ['Let me look', 'The reply hit the length limit.', 0]);
+  await assert.rejects(chatStream('http://x', 'k', 'm', [], {}, () => {}, sse(at(frames([{ reasoning: 'hmm' }])))), /length limit before any text/);
+  const json = (content) => sse(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'length' }] }), {}, 'application/json');
+  assert.strictEqual((await chatStream('http://x', 'k', 'm', [], {}, () => {}, json('Hal'))).error, 'The reply hit the length limit.');
+  await assert.rejects(chatStream('http://x', 'k', 'm', [], {}, () => {}, json('')), /length limit before any text/);
+});
+
+test('chatStream: text from different tool rounds is kept apart, in the deltas as in the reply', async () => {
+  const chats = [], deltas = [], call = (content) => frames([{ content }, { tool_calls: [{ index: 0, id: 'c', function: { name: 'web_search', arguments: '{"query":"q"}' } }] }]);
+  const replies = [call('Let me check.'), call(''), frames([{ content: 'It is ' }, { content: 'sunny.' }])];
+  const out = await chatStream('http://x', 'k', 'm', [], {}, (d) => deltas.push(d.content), searchFetch(replies, linkupOk([]), chats), undefined, { key: 'lk' });
+  assert.strictEqual(out.content, 'Let me check.\n\nIt is sunny.'); assert.strictEqual(deltas.join(''), out.content);
+  assert.strictEqual(chats[1].messages[0].content, 'Let me check.'); // what the model wrote, for the model
+});
+
+test('chatStream: parallel tool calls without an index, or all with index 0, stay separate; an id repeated or changed mid-call does not split one', async () => {
+  const fn = (name, args) => ({ function: { ...(name && { name }), arguments: args } });
+  const run = async (...pieces) => {
+    const chats = [];
+    await chatStream('http://x', 'k', 'm', [], {}, () => {}, searchFetch([toolFrames(pieces.map((p) => [p])), frames([{ content: 'ok' }])], linkupOk([]), chats), undefined, { key: 'lk' });
+    return chats[1].messages[0].tool_calls.map((c) => c.function.arguments);
+  };
+  const a = '{"query":"a"}', b = '{"query":"b"}', name = 'web_search';
+  assert.deepStrictEqual(await run({ id: '1', ...fn(name, '{"query":') }, { ...fn('', '"a"}') }, { id: '2', ...fn(name, b) }), [a, b]);
+  assert.deepStrictEqual(await run({ index: 0, id: '1', ...fn(name, a) }, { index: 0, id: '2', ...fn(name, b) }), [a, b]);
+  assert.deepStrictEqual(await run({ index: 0, id: '1', ...fn(name, '{"query":') }, { index: 1, id: '2', ...fn(name, '{"query":') }, { index: 0, id: '1', ...fn(name, '"a"}') }, { index: 1, id: 'x', ...fn('', '"b"}') }), [a, b]);
 });
 
 test('web search: without a search key nothing changes (no tools in the request)', async () => {

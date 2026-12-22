@@ -170,6 +170,8 @@ async function linkupSearch(key, q, fetchFn = fetch, signal) {
 // One streamed request. onDelta({reasoning, content}) fires as text arrives; resolves to the full {content, reasoning}.
 // If the stream breaks or is stopped after some text arrived, the partial reply is returned with `error` or `stopped` set.
 // Tool calls the model makes are pushed onto `calls` as {id, type, function:{name, arguments}}.
+/** A reply that hit the length limit: its text with an error, or a throw when there is none (as in anthropic.js). */
+const cutOff = (out) => { if (!out.content) throw new Error('The reply hit the length limit before any text.'); return { ...out, error: 'The reply hit the length limit.' }; };
 const NO_USAGE = new Set(); // endpoints that rejected stream_options, for as long as the app runs
 /**
  * @param {string} endpoint
@@ -206,13 +208,15 @@ async function streamOnce(endpoint, key, model, messages, extra, onDelta, fetchF
     if (json.error) throw new Error(json.error.message || JSON.stringify(json.error));
     const m = json.choices?.[0]?.message || {}, p = parts(m.content);
     emit(pickReasoning(m) + p.reasoning, p.content, true);
-    for (const c of m.tool_calls || []) calls.push({ id: c.id, type: 'function', function: { name: c.function?.name || '', arguments: c.function?.arguments || '' }, ...(c.extra_content && { extra_content: c.extra_content }) });
+    const short = json.choices?.[0]?.finish_reason === 'length';
+    if (!short) for (const c of m.tool_calls || []) calls.push({ id: c.id, type: 'function', function: { name: c.function?.name || '', arguments: c.function?.arguments || '' }, ...(c.extra_content && { extra_content: c.extra_content }) });
     if (json.usage) out.usage = json.usage;
     const cost = costOf(json); if (cost !== undefined) out.cost = cost;
-    return out;
+    return short ? cutOff(out) : out;
   }
 
-  const byIndex = []; // streamed tool calls arrive in pieces: id and name first, then the arguments text
+  const streamed = [], at = {}; // tool calls arrive in pieces: id and name first, then the arguments text. `at` is the one each index is filling
+  let short = false;
   const handle = (line) => {
     line = line.trim();
     if (!line.startsWith('data:')) return false;
@@ -224,8 +228,11 @@ async function streamOnce(endpoint, key, model, messages, extra, onDelta, fetchF
     const cost = costOf(j); if (cost !== undefined) out.cost = cost;
     const d = j.choices?.[0]?.delta || {}, p = parts(d.content);
     emit(pickReasoning(d) + p.reasoning, p.content);
+    if (j.choices?.[0]?.finish_reason === 'length') short = true;
     for (const t of d.tool_calls || []) {
-      const c = (byIndex[t.index ?? 0] ||= { id: '', type: 'function', function: { name: '', arguments: '' } });
+      let c = at[t.index ?? 0];
+      // Some servers send no index, or 0 for every call: a new id with a name is the next call (an id alone can change mid-call)
+      if (!c || (t.id && c.id && t.id !== c.id && t.function?.name)) streamed.push(c = at[t.index ?? 0] = { id: '', type: 'function', function: { name: '', arguments: '' } });
       if (t.id) c.id = t.id;
       if (t.function?.name) c.function.name ||= t.function.name;
       if (t.extra_content) c.extra_content = t.extra_content; // Gemini's thought signature: it rejects the follow-up without it
@@ -250,8 +257,10 @@ async function streamOnce(endpoint, key, model, messages, extra, onDelta, fetchF
     cut = signal?.aborted ? { stopped: true } : { error: e.message };
   } finally { reader.cancel().catch(() => {}); }
   emit('', '', true); // flush anything the think splitter held back
-  calls.push(...byIndex.filter(Boolean));
-  return cut ? { ...out, ...cut } : out;
+  if (cut) return { ...out, ...cut };
+  if (short) return cutOff(out); // its last tool call may be cut off too, so nothing runs
+  calls.push(...streamed);
+  return out;
 }
 
 // An error that can mean "this model takes no tools": a 4xx other than a bad key, a block, a timeout or a rate limit, or a 500 (llama.cpp
@@ -281,6 +290,11 @@ async function chatStream(endpoint, key, model, messages, extra = {}, onDelta = 
   if (!search && !mcp) { const r = await once(endpoint, key, model, messages, extra, onDelta, fetchFn, signal, []); delete r.blocks; return r; } // Anthropic's raw blocks are only for the tool loop
   const tools = [...(search ? [SEARCH_TOOL] : []), ...(mcp ? mcp.defs : [])], rounds = mcp ? TOOL_ROUNDS : SEARCH_ROUNDS;
   const total = { content: '', reasoning: '' }, msgs = /** @type {object[]} */ ([...messages]);
+  let gap = false; // the next text starts a new round, and so a new paragraph
+  const say = (d) => {
+    if (gap && d.content) { gap = false; total.content += '\n\n'; d = { ...d, content: '\n\n' + d.content }; }
+    onDelta(d);
+  };
   let searches = 0; // Linkup requests so far in this reply, across rounds and parallel calls
   const add = (r, c) => { total.reasoning += r; total.content += c; };
   const note = (text) => { add(text, ''); onDelta({ reasoning: text, content: '', note: true }); }; // our own text, so stats don't time it as the model's
@@ -298,7 +312,7 @@ async function chatStream(endpoint, key, model, messages, extra = {}, onDelta = 
   for (let round = 0; ; round++) {
     const final = round >= rounds, calls = [];
     // tools stay in the request on the last round (tool_choice none): some backends reject tool messages when no tools are defined
-    const out = await once(endpoint, key, model, msgs, { ...extra, tools, tool_choice: final ? 'none' : 'auto' }, onDelta, fetchFn, signal, calls)
+    const out = await once(endpoint, key, model, msgs, { ...extra, tools, tool_choice: final ? 'none' : 'auto' }, say, fetchFn, signal, calls)
       .catch((e) => {
         if (kept()) return { content: '', reasoning: '', ...(signal?.aborted ? { stopped: true } : { error: e.message }) };
         if (round === 0 && !search && mcp.onlyCreate && !signal?.aborted && TOOLS_REFUSED(e)) return { content: '', reasoning: '', refused: e };
@@ -309,6 +323,7 @@ async function chatStream(endpoint, key, model, messages, extra = {}, onDelta = 
       return { ...r, ...(/\btools?\b|function|tool_choice/i.test(out.refused.message) && { noTools: true }) };
     }
     add(out.reasoning, out.content); addUsage(out.usage);
+    gap = !!total.content.trim();
     if (out.cost !== undefined) total.cost = (total.cost || 0) + out.cost; // every round is billed
     if (out.error || out.stopped || final || !calls.length) return end({ ...(out.error && { error: out.error }), ...(out.stopped && { stopped: true }) });
     // Thinking-mode providers (DeepSeek, GLM, Kimi) reject the follow-up with a 400 unless the round's reasoning goes back with its tool calls

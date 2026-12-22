@@ -215,6 +215,14 @@ function expandRich(html, files) {
   bar.append(el('span', null, 'Preview'), close); ov.append(bar, f); document.body.append(ov);
   document.addEventListener('keydown', onKey); close.focus(); loadFrame(f, html, files);
 }
+// A link clicked in a frame (lib.js FRAME_JS) opens like any other link in a reply. The frame's own scripts can send this too, so it takes a real click, which counts here as well.
+let lastLink = 0; // and one link a second, so a click can't be used to open hundreds
+addEventListener('message', (e) => {
+  const url = e.data?.richLink; if (typeof url !== 'string' || !SAFE_HREF.test(url) || !navigator.userActivation.isActive || Date.now() - lastLink < 1000) return;
+  if (![.../** @type {NodeListOf<HTMLIFrameElement>} */ (document.querySelectorAll('.rich iframe, .richview iframe'))].some((x) => x.contentWindow === e.source)) return;
+  lastLink = Date.now();
+  const a = el('a'); a.href = url; a.click();
+});
 // Frames report their content height so a rich block grows to fit inside the reply.
 addEventListener('message', (e) => {
   const h = e.data?.richHeight; if (typeof h !== 'number') return;
