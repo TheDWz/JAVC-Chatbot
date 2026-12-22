@@ -10,7 +10,7 @@ The user pastes Claude-style JSON into Settings → Tools. `parseConfig(text)` a
 - `{type: 'stdio', command, args, env}`: a local server (desktop only), or
 - `{type: 'http', url, headers}`: a remote server (desktop and phones).
 
-Legacy SSE entries are rejected with a hint. `store.saveMcp` validates the text with `parseConfig` first, so a bad paste saves nothing. The config is stored encrypted like a key (see [storage.md](storage.md)).
+Legacy SSE entries are rejected with a hint. The page sends the box's text only when it was edited: an untouched box can be empty because the saved servers are still loading or couldn't be read, and saving that would remove them. `store.saveMcp` validates the text with `parseConfig` first, so a bad paste saves nothing. The config is stored encrypted like a key (see [storage.md](storage.md)).
 
 **Commands in the chat box.** A message starting with `/mcp` runs a command instead of being sent, in Claude Code's `claude mcp …` syntax, so a README's line works with `claude ` swapped for `/`. `Lib.mcpCommand` (`lib.js`) splits it shell-style (`Lib.words`) and reads:
 

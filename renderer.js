@@ -1544,11 +1544,12 @@ $('mcpon').onchange = async () => {
   else if ($('mcpon').checked && !state.mcp.hasConfig && !mcpDirty) { $('mcperr').textContent = 'Paste your servers below and save.'; $('mcperr').hidden = false; }
 };
 $('mcpsave').onclick = async () => {
-  const sent = $('mcpconfig').value, auto = state.mcp.autoApprove;
-  if (!(await saveMcp({ config: sent, ...(sent.trim() && { enabled: true }) }))) return; // saving servers turns MCP on
+  const sent = $('mcpconfig').value, auto = state.mcp.autoApprove, dirty = mcpDirty, empty = dirty ? !sent.trim() : !state.mcp.hasConfig;
+  if (empty && !dirty) return; // nothing typed and nothing saved
+  if (!(await saveMcp({ ...(dirty && { config: sent }), ...(!empty && { enabled: true }) }))) return; // saving servers turns MCP on; an untouched box may not show them (still loading, or unreadable), so it's never sent
   $('mcpon').checked = state.mcp.enabled;
   if ($('mcpconfig').value === sent) mcpDirty = false; // typed again while saving: stays unsaved
-  toast(!sent.trim() ? 'Servers removed' : auto && !state.mcp.autoApprove ? 'Servers saved. Auto-approve is off until you turn it on again' : 'Servers saved');
+  toast(empty ? 'Servers removed' : auto && !state.mcp.autoApprove ? 'Servers saved. Auto-approve is off until you turn it on again' : 'Servers saved');
 };
 $('mcpreload').onclick = () => showMcpStatus(true);
 
