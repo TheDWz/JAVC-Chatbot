@@ -40,7 +40,8 @@
     "marked": "^18.1.2",
     "pdf-parse": "^2.4.5",
     "pdfmake": "0.3.14",
-    "pptxgenjs": "4.0.1"
+    "pptxgenjs": "4.0.1",
+    "undici": "^7.30.5"
   },
   "author": {
     "name": "TheDWz",
@@ -73,6 +74,7 @@
         "disk.js",
         "lib.js",
         "mcp.js",
+        "net.js",
         "make.js",
         "renderer.js",
         "index.html",
@@ -98,6 +100,7 @@
         "disk.js",
         "lib.js",
         "mcp.js",
+        "net.js",
         "make.js",
         "renderer.js",
         "index.html",

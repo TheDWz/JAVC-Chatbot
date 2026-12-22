@@ -43,10 +43,28 @@ document.addEventListener('input', (e) => { if (e.target instanceof HTMLTextArea
 
 const newChat = () => ({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), title: '', created: Date.now(), updated: Date.now(), personaId: state.personaId, messages: [] });
 let state = { profiles: [], activeId: '', templates: [], effort: '', personas: [], personaId: 'default', render: { markdown: true, html: true, css: true, js: true }, theme: { id: 'indigo', gradient: false }, summarizer: { profileId: '', model: '' }, contextLimit: { on: false, tokens: Lib.DEFAULT_CTX }, files: { create: true, ask: true, feedBack: true, keepDays: 0 } }, settings = {}, chat = newChat(), chatList = [], busy = false, toastTimer, errTimer;
+// Only the latest click decides which chat is open, and no reply starts while that is unsettled, so nothing lands in the wrong chat:
+// `opening` is the chat being loaded, `hold` says what else has to finish first (a delete, an import, a persona switch).
+let openSeq = 0, opening = '', hold = '';
+const cancelOpen = () => { openSeq++; opening = ''; };
+/** True, with a toast saying why, while the open chat can't take a message or an edit. */
+function waiting() {
+  const why = busy ? 'Wait for the reply to finish' : hold || (opening && 'Wait for the chat to open');
+  if (why) toast(why);
+  return !!why;
+}
+/** Runs `fn` with `hold` set to `why`. One at a time: a second is refused, with a toast, and gives undefined. */
+async function exclusive(why, fn) {
+  if (hold) return toast(hold);
+  hold = why;
+  try { return await fn(); } finally { hold = ''; }
+}
 
+/** Shows a pop-up above everything: showing a popover puts it on top of any open dialog, so it's shown anew each time. */
+const raise = (t) => { t.hidePopover(); t.showPopover(); void t.offsetWidth; t.classList.add('show'); }; // reading the width starts the entrance from its hidden look
 // Red pop-up for failures; long server messages stay a little longer so they can be read.
 function showError(text) {
-  const t = $('errtoast'); t.replaceChildren(svg(ICON.alert), el('span', null, text)); t.classList.add('show');
+  const t = $('errtoast'); raise(t); t.replaceChildren(svg(ICON.alert), el('span', null, text));
   clearTimeout(errTimer); errTimer = setTimeout(() => t.classList.remove('show'), Math.min(8000, 3500 + text.length * 25));
 }
 // `settings` is a flat view of the active profile plus the global reasoning level, so the code below can read settings.model etc.
@@ -66,7 +84,7 @@ function refreshPersonaUi() { const bot = personaOf(chat)?.bot; $('input').place
 const isLocal = (u) => /^https?:\/\/(localhost|127\.|\[::1\]|10\.|192\.168\.)/i.test(u || '');
 
 function toast(text) {
-  $('toast').textContent = text; $('toast').classList.add('show');
+  raise($('toast')); $('toast').textContent = text;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), 1800);
 }
 /** Copies text and says so. Both apps copy through native code (Electron's main process, the Android plugin), since the page's own clipboard access is blocked or unreliable. */
@@ -197,6 +215,14 @@ function expandRich(html, files) {
   bar.append(el('span', null, 'Preview'), close); ov.append(bar, f); document.body.append(ov);
   document.addEventListener('keydown', onKey); close.focus(); loadFrame(f, html, files);
 }
+// A link clicked in a frame (lib.js FRAME_JS) opens like any other link in a reply. The frame's own scripts can send this too, so it takes a real click, which counts here as well.
+let lastLink = 0; // and one link a second, so a click can't be used to open hundreds
+addEventListener('message', (e) => {
+  const url = e.data?.richLink; if (typeof url !== 'string' || !SAFE_HREF.test(url) || !navigator.userActivation.isActive || Date.now() - lastLink < 1000) return;
+  if (![.../** @type {NodeListOf<HTMLIFrameElement>} */ (document.querySelectorAll('.rich iframe, .richview iframe'))].some((x) => x.contentWindow === e.source)) return;
+  lastLink = Date.now();
+  const a = el('a'); a.href = url; a.click();
+});
 // Frames report their content height so a rich block grows to fit inside the reply.
 addEventListener('message', (e) => {
   const h = e.data?.richHeight; if (typeof h !== 'number') return;
@@ -250,7 +276,13 @@ async function imageUrl(f) {
 /** How many bytes a base64 data URL holds. */
 const dataUrlBytes = (u) => Math.round((u.length - u.indexOf(',') - 1) * 3 / 4);
 
-async function attach(files) {
+let attaching = 0, attachQueue = Promise.resolve();
+/** Attaches `files` after any still being read, so the limit counts those too; Send waits for them. */
+function attach(files) {
+  attaching++;
+  return (attachQueue = attachQueue.then(() => addFiles(files)).finally(() => { attaching--; }));
+}
+async function addFiles(files) {
   for (const f of files) {
     if (pending.length >= MAX_FILES) { toast(`Max ${MAX_FILES} files per message`); break; }
     try {
@@ -320,11 +352,13 @@ function openFile(f, url) {
   const d = $('filedlg'), img = /** @type {HTMLImageElement} */ ($('fileimg'));
   $('filetitle').textContent = f.name; $('filesub').textContent = `${f.mime} · ${fmtSize(f.size)}`;
   img.hidden = !url; img.src = url; img.alt = f.name;
-  $('fileerr').hidden = true;
+  $('filesaveerr').hidden = true;
   showPreview(f);
   $('filesave').onclick = async () => {
+    $('filesave').disabled = true; // one save screen at a time
     try { if ((await window.api.saveAttachment(f.ref, f.name, f.mime)).saved) { d.close(); toast('Saved'); } }
-    catch (e) { $('fileerr').textContent = 'Could not save: ' + cleanErr(e); $('fileerr').hidden = false; } // a toast would sit under the dialog
+    catch (e) { $('filesaveerr').textContent = 'Could not save: ' + cleanErr(e); $('filesaveerr').hidden = false; }
+    finally { $('filesave').disabled = false; }
   };
   d.showModal(); $('filesave').focus();
 }
@@ -465,7 +499,7 @@ async function xlsxPreview(read) {
         if (i >= PREVIEW.cols) { wide = true; continue; }
         const t = c.getAttribute('t'), v = tags(c, 'v')[0]?.textContent, f = tags(c, 'f')[0]?.textContent;
         let val = t === 'inlineStr' ? runsOf(c) : t === 's' ? strings[+v] ?? '' : t === 'b' ? (v === '1' ? 'TRUE' : 'FALSE') : v ?? '';
-        if (v === undefined && f) val = '=' + f; // no saved result: Excel works it out on opening
+        if (v === undefined && f) val = '=' + f.replace(/_xlfn\.(_xlws\.)?/g, ''); // no saved result: Excel works it out on opening. Newer functions have a prefix in the file (make.js) that Excel doesn't show
         cells[i] = val;
       }
       rows[at] = Array.from(cells, (x) => x ?? '');
@@ -541,20 +575,31 @@ function versionNav(m) {
   nav.append(arrow(ICON.left, 'Previous version', -1), el('span', 'vcount', `${v + 1}/${n}`), arrow(ICON.right, 'Next version', 1));
   return nav;
 }
-const rerender = (top = $('scroll').scrollTop) => { renderChat(); $('scroll').scrollTop = top; };
+/** Redraws the chat where the user was reading it. Edit boxes that are open stay open with their text, except on message `saved`. */
+function rerender(top = $('scroll').scrollTop, saved = -1) {
+  const rows = () => /** @type {NodeListOf<HTMLElement>} */ ($('log').querySelectorAll(':scope > .row')); // one per message
+  const drafts = [...rows()].map((r) => /** @type {HTMLTextAreaElement|null} */ (r.querySelector('.edit textarea'))?.value);
+  renderChat();
+  for (const [i, r] of rows().entries()) {
+    if (drafts[i] === undefined || i === saved) continue;
+    /** @type {HTMLElement} */ (r.querySelector('.actions').lastElementChild).click(); // Edit is always the last button
+    const ta = /** @type {HTMLTextAreaElement} */ (r.querySelector('.edit textarea')); ta.value = drafts[i]; fitBox(ta);
+  }
+  $('scroll').scrollTop = top;
+}
 /** Puts `next` in place of message `m`, saves and redraws. The title follows the first message unless it was changed. */
 function setMsg(m, next) {
-  if (busy) return toast('Wait for the reply to finish');
+  if (waiting()) return;
   const i = chat.messages.indexOf(m);
   if (i < 0) return;
   if (i === 0 && m.role === 'user' && chat.title === titleOf(m.text, m.files)) chat.title = titleOf(next.text, next.files);
   if (i < (chat.summary?.upto ?? 0)) delete chat.summary; // it no longer says what this message says; a new one is made when needed
-  chat.messages[i] = next; persist(); rerender();
+  chat.messages[i] = next; persist(); rerender(undefined, i);
 }
 
 // Edit adds a version of the message; later messages stay, and a later Regenerate uses the edited text.
 function editMsg(m, body, bubble, actions) {
-  if (busy) return toast('Wait for the reply to finish');
+  if (waiting()) return;
   const user = m.role === 'user', box = el('div', 'edit'), ta = el('textarea'), bar = el('div', 'edit-bar');
   const cancel = el('button', 'btn', 'Cancel'), save = el('button', 'btn primary', 'Save');
   cancel.type = save.type = 'button'; ta.value = user ? m.text || '' : m.content; ta.setAttribute('aria-label', 'Edit message');
@@ -562,9 +607,9 @@ function editMsg(m, body, bubble, actions) {
   const hide = [bubble, actions].filter(Boolean);
   const close = () => { box.remove(); for (const n of hide) n.style.display = ''; actions.lastElementChild.focus(); }; // Edit is always the last button
   cancel.onclick = close;
-  ta.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  ta.onkeydown = (e) => { if (e.key === 'Escape' && !e.isComposing) { e.stopPropagation(); close(); } };
   save.onclick = () => {
-    if (busy) return toast('Wait for the reply to finish'); // the box can stay open while a new message is sent
+    if (waiting()) return; // the box can stay open while a new message is sent
     const text = ta.value.trim();
     if (!text && !(user && m.files?.length)) return toast("A message can't be empty");
     if (text === (user ? m.text || '' : m.content).trim()) return close();
@@ -779,6 +824,7 @@ $('modelbtn').onclick = () => ($('modelpop').hidden ? openModelPop() : closeMode
 $('modelbtn').onkeydown = (e) => { if (e.key === 'ArrowDown' && $('modelpop').hidden) { e.preventDefault(); openModelPop(); } };
 $('modelq').oninput = filterModels;
 $('modelq').onkeydown = (e) => {
+  if (e.isComposing) return;
   if (e.key === 'ArrowDown') { e.preventDefault(); setHi(modelHi + 1); }
   else if (e.key === 'ArrowUp') { e.preventDefault(); setHi(modelHi - 1); }
   else if (e.key === 'Enter') { e.preventDefault(); if (modelShown[modelHi]) pickModel(modelShown[modelHi]); }
@@ -953,7 +999,10 @@ async function send() {
   const text = $('input').value.trim();
   let cmd; try { cmd = Lib.mcpCommand(text); } catch (e) { return showError(e.message); }
   if (cmd) return runCommand(cmd, text);
-  if ((!text && !pending.length) || busy || !ready()) return;
+  if (busy) return;
+  if (attaching) return toast('Wait for the files to finish attaching');
+  if (pending.length > MAX_FILES) return toast(`Max ${MAX_FILES} files per message`); // a failed message's files came back next to newer ones
+  if ((!text && !pending.length) || waiting() || !ready()) return;
   const atts = pending; pending = []; renderChips();
   $('input').value = ''; fitBox($('input'));
   const m = { role: 'user', content: Lib.buildContent(text, atts), text, files: atts.map(({ name, size, kind }) => ({ name, size, kind })) };
@@ -968,7 +1017,7 @@ async function send() {
     // drop the failed turn and put the draft back in front of whatever was typed meanwhile
     chat.messages.pop(); userRow.remove();
     $('input').value = [text, $('input').value].filter(Boolean).join('\n'); fitBox($('input'));
-    pending = [...atts, ...pending].slice(0, MAX_FILES); renderChips();
+    pending = [...atts, ...pending]; renderChips();
     if (chat.messages.length) persist(); // keeps a summary made before the reply failed, and the tokens it used
   }
 }
@@ -1009,7 +1058,7 @@ $('input').addEventListener('blur', renderCmdMenu);
 // A user message gets a new reply; a reply gets a new version. Everything after is dropped, unless the new reply fails or
 // is cut short (by Stop or a broken connection): then the old messages come back, where the user was reading them.
 async function regenerate(m) {
-  if (busy) return toast('Wait for the reply to finish');
+  if (waiting()) return;
   const i = chat.messages.indexOf(m);
   if (i < 0 || !ready()) return;
   const prev = chat.messages, prevSummary = chat.summary, top = $('scroll').scrollTop;
@@ -1019,7 +1068,7 @@ async function regenerate(m) {
   };
   const t = m.role === 'user' ? i + 1 : i, base = prev[t]?.role === 'assistant' ? prev[t] : undefined;
   if (t < (chat.summary?.upto ?? 0)) delete chat.summary; // it covers messages that are being dropped
-  chat.messages = prev.slice(0, t); renderChat();
+  chat.messages = prev.slice(0, t); rerender(); scrollDown();
   let out;
   try { out = await generate(base); } catch { return restore(); }
   if (out.error) { restore(); showError('Regenerate was cut off, so the previous reply was kept: ' + out.error); }
@@ -1055,13 +1104,29 @@ function renderChat() {
 }
 function startNew() {
   if (busy) return;
-  chat = newChat(); showEmpty(); refreshPersonaUi(); renderList(); focusInput();
+  cancelOpen(); chat = newChat(); showEmpty(); refreshPersonaUi(); renderList(); focusInput();
   if (narrow()) applyHist(false);
 }
+/** Loads chat `id` and shows it, unless another was opened meanwhile. Returns whether it's shown. */
+async function loadChat(id) {
+  cancelOpen(); opening = id;
+  const mine = openSeq;
+  try {
+    const c = await window.api.loadChat(id);
+    if (mine !== openSeq) return false;
+    chat = c; opening = '';
+  } catch (e) {
+    if (mine === openSeq) { opening = ''; showError('Could not open chat: ' + cleanErr(e)); }
+    return false;
+  }
+  renderChat(); refreshPersonaUi(); renderList();
+  return true;
+}
 async function openChat(id) {
-  if (busy || id === chat.id) return;
-  try { chat = await window.api.loadChat(id); } catch (e) { return showError('Could not open chat: ' + cleanErr(e)); }
-  renderChat(); fade($('log'), 0, 160); refreshPersonaUi(); renderList(); focusInput();
+  if (busy) return;
+  if (id === chat.id) return cancelOpen(); // back to the one on screen
+  if (!(await loadChat(id))) return;
+  fade($('log'), 0, 160); focusInput();
   if (narrow()) applyHist(false);
 }
 
@@ -1073,13 +1138,16 @@ async function confirmDelete(id, btn) {
     clearTimeout(armTimer); armTimer = setTimeout(() => { armedId = null; renderList(); }, 3000);
     return;
   }
-  armedId = null; clearTimeout(armTimer);
-  try { await window.api.deleteChat(id); } catch (e) { return showError('Could not delete chat: ' + cleanErr(e)); }
-  if (id === chat.id) { chat = newChat(); showEmpty(); refreshPersonaUi(); }
+  await exclusive('Wait for the chat to be deleted', async () => {
+    try { await window.api.deleteChat(id); } catch (e) { return showError('Could not delete chat: ' + cleanErr(e)); }
+    if (id === opening) cancelOpen();
+    if (id === chat.id) { chat = newChat(); showEmpty(); refreshPersonaUi(); }
+  });
   refreshList();
 }
 
 function renderList() {
+  armedId = null; clearTimeout(armTimer); // the redrawn row no longer says Confirm?
   const d = new Date(), today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(), day = 864e5;
   const groupOf = (t) => (t >= today ? 'Today' : t >= today - day ? 'Yesterday' : t >= today - 7 * day ? 'Previous 7 days' : 'Older');
   const nodes = []; let last = '';
@@ -1114,10 +1182,9 @@ $('histscrim').onclick = () => applyHist(false); // narrow screens: tapping besi
 /* exported closeTopLayer */
 function closeTopLayer() {
   if (closeSelPop()) return true;
-  const rich = /** @type {HTMLElement|null} */ (document.querySelector('.richview')); if (rich) { /** @type {HTMLElement|null} */ (rich.querySelector('.richview-bar .btn'))?.click(); return true; }
-  // Settings is the only dialog that opens another (the profile editor) on top of itself, so close any other one first.
-  const open = [.../** @type {NodeListOf<HTMLDialogElement>} */ (document.querySelectorAll('dialog[open]'))], dlg = open.find((d) => d.id !== 'prefs') || open[0];
+  const dlg = document.elementFromPoint(1, 1)?.closest('dialog'); // the topmost open dialog: its backdrop covers the page, and what's under it is inert
   if (dlg) { dlg.close(); return true; }
+  const rich = /** @type {HTMLElement|null} */ (document.querySelector('.richview')); if (rich) { /** @type {HTMLElement|null} */ (rich.querySelector('.richview-bar .btn'))?.click(); return true; }
   if (!$('modelpop').hidden) { closeModelPop(); return true; }
   if (!$('morepop').hidden) { closeMore(); return true; }
   if (narrow() && !document.querySelector('.app').classList.contains('nohist')) { applyHist(false); return true; }
@@ -1129,12 +1196,14 @@ function closeTopLayer() {
 // The persona is fixed per chat; switching the dropdown filters the list and opens a fresh chat if the open one belongs elsewhere.
 function personaChanged(st) {
   applyState(st);
-  if (personaIdOf(chat) !== state.personaId) { chat = newChat(); showEmpty(); } else if (!chat.messages.length) showEmpty();
+  if (!busy && personaIdOf(chat) !== state.personaId) { cancelOpen(); chat = newChat(); showEmpty(); } else if (!chat.messages.length) showEmpty();
   refreshPersonaUi(); renderList();
 }
 async function selectPersona(id) {
   if (busy) return;
-  try { personaChanged(await window.api.patchSettings({ personaId: id })); } catch (e) { showError(cleanErr(e)); applyState(state); }
+  if (hold) applyState(state); // refused below: put the dropdown back
+  try { await exclusive('Wait for the persona to change', async () => personaChanged(await window.api.patchSettings({ personaId: id }))); }
+  catch (e) { showError(cleanErr(e)); applyState(state); }
 }
 let editingPersona = null, psDelTimer;
 function openPersonaDialog(isNew) {
@@ -1184,12 +1253,14 @@ function openDup(c) {
 $('dupcancel').onclick = () => $('dupdlg').close();
 $('dupform').onsubmit = async (e) => {
   e.preventDefault(); $('duperr').hidden = true;
+  const go = /** @type {HTMLButtonElement} */ (e.submitter); go.disabled = true; // a second press would make a second copy
   try {
     const src = await window.api.loadChat(dupSource.id), now = Date.now();
     const copy = { ...src, id: newChat().id, title: `${src.title || 'New chat'} (copy)`, created: now, updated: now, personaId: $('dupsel').value };
     await window.api.saveChat(copy);
     $('dupdlg').close(); await selectPersona(copy.personaId); await refreshList(); await openChat(copy.id); toast('Chat duplicated');
   } catch (err) { $('duperr').textContent = cleanErr(err); $('duperr').hidden = false; }
+  finally { go.disabled = false; }
 };
 
 let editingId = null, delTimer, keyDirty = false; // editingId null = creating a new profile
@@ -1237,7 +1308,7 @@ $('pform').onsubmit = async (e) => {
     if (keyDirty) p.key = $('key').value; // an untouched key field must never overwrite the stored key
     const st = await window.api.saveProfile(p);
     $('settings').close(); profileSaved(st, !p.id || p.id === state.activeId); toast('Saved');
-  } catch (err) { $('perr').textContent = cleanErr(err); $('perr').hidden = false; } // inline: toasts sit under the modal dialog
+  } catch (err) { $('perr').textContent = cleanErr(err); $('perr').hidden = false; }
 };
 $('pcancel').onclick = () => $('settings').close();
 $('pdelete').onclick = async () => {
@@ -1270,6 +1341,7 @@ addEventListener('dragleave', (e) => { if (hasFiles(e) && --dragDepth <= 0) { dr
 addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
 addEventListener('drop', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth = 0; $('drop').classList.remove('on'); attach([...e.dataTransfer.files]); });
 $('input').onkeydown = (e) => {
+  if (e.isComposing) return; // the keys belong to the input method (Japanese, Chinese…): Enter picks a word
   // While what's typed is part of a command, the menu takes the keys; past it, the rows are only reminders
   const t = $('input').value, list = $('cmdpop').hidden ? [] : cmdMatches(), c = list.some((x) => x.stem.startsWith(t)) ? list[cmdHi] : undefined;
   if (c && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); cmdHi = (cmdHi + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length; return renderCmdMenu(); }
@@ -1331,7 +1403,7 @@ $('expbtn').onclick = async () => {
   $('expbtn').disabled = true;
   try {
     const r = await window.api.exportChats({ format: $('expformat').value, passphrase: pass });
-    if (r.saved) toast(`Exported ${plural(r.count, 'chat')}${r.missed ? `; ${r.missed} couldn't be read` : ''}${r.filesMissed ? `; ${plural(r.filesMissed, 'attached file')} left out (unreadable, or over the 200 MB an export holds)` : ''}`);
+    if (r.saved) toast(`Exported ${plural(r.count, 'chat')}${r.missed ? `; ${r.missed} couldn't be read` : ''}${r.filesMissed ? `; ${plural(r.filesMissed, 'attached file')} left out (unreadable, or too much for one export)` : ''}`);
   } catch (e) { fail('Could not export: ' + cleanErr(e)); }
   finally { $('expbtn').disabled = false; }
 };
@@ -1350,17 +1422,20 @@ $('impfile').onchange = async () => {
 };
 /** Imports importText; shows a failure in `err` and returns false. */
 async function runImport(pass, err) {
+  if (busy) { toast('Wait for the reply to finish first'); return false; } // one may have started since the file was picked
+  return !!(await exclusive('Wait for the import to finish', () => importNow(pass, err)));
+}
+async function importNow(pass, err) {
   err.hidden = true;
   let r;
   try { r = await window.api.importChats(importText, pass); }
   catch (e) { err.textContent = cleanErr(e); err.hidden = false; return false; }
   importText = '';
-  const extra = [r.updated && `${r.updated} updated`, r.kept && `${r.kept} already up to date`, r.skipped && `${r.skipped} skipped`].filter(Boolean);
+  const extra = [r.updated && `${r.updated} updated`, r.kept && `${r.kept} already up to date`, r.skipped && `${r.skipped} skipped`, r.filesTooBig && `${plural(r.filesTooBig, 'attached file')} left out, over the 10 MB a phone can take`].filter(Boolean);
   toast(`Imported ${plural(r.added + r.updated, 'chat')}${extra.length ? ` (${extra.join(', ')})` : ''}`);
   await refreshList().catch((e) => showError('Could not load chats: ' + cleanErr(e)));
-  if (r.ids.includes(chat.id) && !busy) { // the open chat was replaced: show the imported copy, so a later save can't undo it
-    try { chat = await window.api.loadChat(chat.id); renderChat(); refreshPersonaUi(); } catch (e) { showError('Could not open chat: ' + cleanErr(e)); }
-  }
+  const open = opening || chat.id;
+  if (r.ids.includes(open)) await loadChat(open); // it was replaced: show the imported copy, so a later save can't undo it
   return true;
 }
 $('impcancel').onclick = () => $('impdlg').close();
@@ -1372,6 +1447,7 @@ $('impform').onsubmit = async (e) => {
 };
 function openPrefs(pane) {
   const now = Lib.themeColors(state.theme); $('c1').value = now.a1; $('c2').value = now.a2; $('gradon').checked = state.theme.gradient; // shortcut: custom colors start from the current theme; they aren't remembered while a preset is active
+  $('fileerr').hidden = true;
   renderThemes(); renderProfiles(); syncReplies(); loadSearchPane(); loadFilesPane(); loadMcpPane(); loadChatsPane(); showPane(pane); $('prefs').showModal(); $('tab-' + pane).focus();
 }
 for (const n of PANES) $('tab-' + n).onclick = () => showPane(n);
@@ -1381,7 +1457,7 @@ $('prefs').querySelector('[role=tablist]').onkeydown = (e) => {
 };
 $('prefsclose').onclick = () => $('prefs').close();
 $('prefs').onclose = () => {
-  if (prefsDirty && !busy && chat.messages.length) rerender();
+  if (prefsDirty && !(busy || hold || opening) && chat.messages.length) rerender();
   prefsDirty = false; // shortcut: a reply that is still streaming keeps its old look until the chat is reopened
 };
 
@@ -1439,6 +1515,7 @@ function loadFilesPane() {
   $('filenote').hidden = !settings.noFilesFor?.includes(settings.model);
 }
 async function saveFiles(p) {
+  $('fileerr').hidden = true;
   try { applyState(await window.api.patchSettings({ files: p })); }
   catch (e) { $('fileerr').textContent = cleanErr(e); $('fileerr').hidden = false; }
   loadFilesPane();
@@ -1448,8 +1525,8 @@ $('fileask').onchange = () => saveFiles({ ask: $('fileask').checked });
 $('filefeed').onchange = () => saveFiles({ feedBack: $('filefeed').checked });
 $('filekeep').onchange = () => saveFiles({ keepDays: Number($('filekeep').value) });
 $('filetools').onclick = async () => { // Settings → Tools: offer file creation again to a model that turned it down once
-  settings.noFilesFor = (settings.noFilesFor || []).filter((m) => m !== settings.model);
-  try { applyState(await window.api.patchSettings({ noFilesFor: settings.noFilesFor })); } catch (e) { showError(cleanErr(e)); }
+  try { applyState(await window.api.patchSettings({ noFilesFor: (settings.noFilesFor || []).filter((m) => m !== settings.model) })); }
+  catch (e) { return showError(cleanErr(e)); }
   loadFilesPane(); toast('File creation will be offered again');
 };
 
@@ -1540,11 +1617,12 @@ $('mcpon').onchange = async () => {
   else if ($('mcpon').checked && !state.mcp.hasConfig && !mcpDirty) { $('mcperr').textContent = 'Paste your servers below and save.'; $('mcperr').hidden = false; }
 };
 $('mcpsave').onclick = async () => {
-  const sent = $('mcpconfig').value, auto = state.mcp.autoApprove;
-  if (!(await saveMcp({ config: sent, ...(sent.trim() && { enabled: true }) }))) return; // saving servers turns MCP on
+  const sent = $('mcpconfig').value, auto = state.mcp.autoApprove, dirty = mcpDirty, empty = dirty ? !sent.trim() : !state.mcp.hasConfig;
+  if (empty && !dirty) return; // nothing typed and nothing saved
+  if (!(await saveMcp({ ...(dirty && { config: sent }), ...(!empty && { enabled: true }) }))) return; // saving servers turns MCP on; an untouched box may not show them (still loading, or unreadable), so it's never sent
   $('mcpon').checked = state.mcp.enabled;
   if ($('mcpconfig').value === sent) mcpDirty = false; // typed again while saving: stays unsaved
-  toast(!sent.trim() ? 'Servers removed' : auto && !state.mcp.autoApprove ? 'Servers saved. Auto-approve is off until you turn it on again' : 'Servers saved');
+  toast(empty ? 'Servers removed' : auto && !state.mcp.autoApprove ? 'Servers saved. Auto-approve is off until you turn it on again' : 'Servers saved');
 };
 $('mcpreload').onclick = () => showMcpStatus(true);
 
@@ -1585,7 +1663,7 @@ window.api.onToolApproval?.((/** @type {{server: string, tool: string, args: any
 }));
 
 // ---- Summary model pickers (Settings → Summaries and the persona dialog): a profile, "Chat model" first, then one of that profile's models ----
-/** Fills a picker with `s` ({profileId, model}) chosen. Errors go to `err`, since toasts sit under the modal dialog. */
+/** Fills a picker with `s` ({profileId, model}) chosen. Errors go to `err`. */
 function fillSumPicker(prof, model, s, err) {
   prof.replaceChildren(new Option('Chat model', ''), ...state.profiles.map((p) => new Option(p.name, p.id)));
   prof.value = state.profiles.some((p) => p.id === s.profileId) ? s.profileId : ''; refreshSel(prof);
@@ -1636,6 +1714,6 @@ $('ctxtokens').onchange = () => {
   renderModelBtn();
   showEmpty(); renderLevels();
   refreshList().catch((e) => showError('Could not load chats: ' + cleanErr(e)));
-  if (!state.activeId) { openProfileDialog(true); if (first.notice) { $('perr').textContent = first.notice; $('perr').hidden = false; } } // toasts sit under the modal dialog
+  if (!state.activeId) { openProfileDialog(true); if (first.notice) { $('perr').textContent = first.notice; $('perr').hidden = false; } }
   else { focusInput(); if (first.notice) showError(first.notice); }
 })();

@@ -4,4 +4,6 @@
     <string name="title_activity_main">JAVC Chatbot</string>
     <string name="package_name">io.github.thedwz.javcchatbot</string>
     <string name="custom_url_scheme">io.github.thedwz.javcchatbot</string>
+    <string name="reply_channel">Replies in progress</string>
+    <string name="reply_running">Reply in progress</string>
 </resources>

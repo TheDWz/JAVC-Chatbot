@@ -48,6 +48,7 @@ The core never imports Electron or Capacitor. It takes what it needs as argument
 | `lib.js` | Pure helpers shared by the page and Node (UMD, global `Lib`): prompts, rich-reply pages, versions, summaries, stats, themes. |
 | `api.js` | OpenAI-compatible client: model list, streaming, tool rounds, Linkup search; hands Anthropic endpoints to `anthropic.js`. |
 | `anthropic.js` | Anthropic's native Messages API through the official SDK: model list, streaming, thinking. |
+| `net.js` | The redirect rules every platform's `fetch` goes through (`followed`). |
 | `store.js`, `profiles.js` | Settings: profiles, personas, search, MCP, display options, key encryption. |
 | `chats.js` | Saved chats: one file per chat plus an index, and the files the model attaches to replies. |
 | `seal.js` | Chat encryption: the chat key in `chatkey.json` and the sealed `io` `chats.js` writes through. |

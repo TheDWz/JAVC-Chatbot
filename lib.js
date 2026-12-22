@@ -23,7 +23,8 @@
     for (const line of text.split('\n')) {
       const m = /^ {0,3}(`{3,}|~{3,})/.exec(line);
       if (open) { if (m && m[1][0] === open.ch && m[1].length >= open.len && !line.slice(m[0].length).trim()) { out.push([open.start, pos + line.length]); open = null; } }
-      else if (m) open = { ch: m[1][0], len: m[1].length, start: pos };
+      // ```code``` on one line is inline code, not a fence
+      else if (m && !(m[1][0] === '`' && line.slice(m[0].length).includes('`'))) open = { ch: m[1][0], len: m[1].length, start: pos };
       pos += line.length + 1;
     }
     if (open) out.push([open.start, text.length]);
@@ -73,13 +74,14 @@
 
   /** A CSS color from the page, or a neutral grey when it isn't a plain color value (so it can't break out of the style tag). */
   const safeColor = (c) => (typeof c === 'string' && /^[\w#(),.\s%/-]{1,60}$/.test(c) ? c : '#888');
-  const RESIZE = '(()=>{const p=()=>parent.postMessage({richHeight:Math.ceil(Math.max(document.documentElement.getBoundingClientRect().height,document.body.scrollHeight))},"*");const o=new ResizeObserver(p);o.observe(document.documentElement);o.observe(document.body);addEventListener("load",p);p()})()';
+  // In the frame: report the height, and hand a clicked link to the app, since the frame can't open it. Links inside the page, or to the reply's files, are left alone.
+  const FRAME_JS = '(()=>{addEventListener("click",e=>{const a=e.target.closest?.("a[href]");if(!a||e.defaultPrevented||!/^(https?|mailto):$/.test(a.protocol)||(a.host&&a.host===location.host))return;e.preventDefault();parent.postMessage({richLink:a.href},"*")});const p=()=>parent.postMessage({richHeight:Math.ceil(Math.max(document.documentElement.getBoundingClientRect().height,document.body.scrollHeight))},"*");const o=new ResizeObserver(p);o.observe(document.documentElement);o.observe(document.body);addEventListener("load",p);p()})()';
   /** A CSP hash source for `s`. WebCrypto: Node, Electron and the Android WebView all have it. */
   const sha = async (s) => `'sha256-${btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))))}'`;
   /**
-   * The page a rich block runs in: the model's HTML plus a script that reports the content height to the reply.
+   * The page a rich block runs in: the model's HTML plus a script that reports the content height to the reply and clicked links.
    * The desktop (main.js) and Android (JavcPlugin.java) serve `doc` with `csp` as its Content-Security-Policy.
-   * css/js off => the CSP only allows our own <style> and resize <script> (by hash, which a script can't read back like a nonce).
+   * css/js off => the CSP only allows our own <style> and <script> (by hash, which a script can't read back like a nonce).
    * js off also blocks child frames/objects/embeds: a remote child document isn't covered by our script-src and would run its own scripts.
    * shortcut: with CSS off but JS on, scripts can still set element.style from JS (CSSOM isn't covered by CSP); fine for a display preference.
    * @param {string} html The model's HTML.
@@ -93,8 +95,8 @@
     const s = scheme === 'light' ? 'light' : 'dark', css = flags?.css !== false, js = flags?.js !== false;
     html = html.replace(/attachment:([\w.-]+)/g, (m, n) => { const k = n.replace(/\.+$/, ''); return Object.hasOwn(links, k) ? links[k] + n.slice(k.length) : m; }); // a sentence's last dot isn't part of the name
     const style = `:root{color-scheme:${s}}html,body{margin:0;background:transparent}body{color:${safeColor(color)};font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}`;
-    const doc = `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="${s}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${style}</style></head><body>${html}<script>${RESIZE}</script></body></html>`;
-    const csp = ['sandbox allow-scripts', !css && `style-src ${await sha(style)}`, !js && `script-src ${await sha(RESIZE)}; frame-src 'none'; object-src 'none'`].filter(Boolean).join('; ');
+    const doc = `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="${s}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${style}</style></head><body>${html}<script>${FRAME_JS}</script></body></html>`;
+    const csp = ['sandbox allow-scripts', !css && `style-src ${await sha(style)}`, !js && `script-src ${await sha(FRAME_JS)}; frame-src 'none'; object-src 'none'`].filter(Boolean).join('; ');
     return { doc, csp };
   }
   const RICH_MAX = 2_000_000;
@@ -230,7 +232,7 @@
     for (; i < text.length; i++) {
       const c = text[i];
       if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
-      else if (c === '"') q = true;
+      else if (c === '"' && !cell.trim()) q = true; // later in a cell it's only a character, as in 55" screen
       else if (c === ',') { row.push(cell); cell = ''; }
       else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; endRow(); if (rows.length > max) break; }
       else cell += c;

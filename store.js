@@ -48,7 +48,7 @@ module.exports = ({ io, crypto }) => {
       if (profiles.known(j)) raw = j; else await quarantine(); // damaged or unrecognised: keep it for recovery instead of treating this as a first run and overwriting it
     }
     const st = profiles.migrate(raw);
-    let changed = text !== null && raw.version !== 2; // persist a migrated file right away so profile ids stay stable
+    let changed = text !== null && (raw.version !== 2 || !raw.pruned); // persist a migrated file right away so profile ids stay stable
     if (await crypto.available()) { // upgrade leftover plaintext keys now that a keyring is available
       for (const p of [...st.profiles, st.search, st.mcp, ...Object.values(st.mcp.auth)]) if (p.keyPlain) { Object.assign(p, await encKey(p.keyPlain)); delete p.keyPlain; changed = true; }
     }
@@ -156,10 +156,11 @@ module.exports = ({ io, crypto }) => {
       else delete st.mcp.auth[name];
       await write(st);
     }),
-    /** Remembers "Always allow" for one server's tool. */
-    allowMcpTool: serial(async (server, tool) => {
+    /** Remembers "Always allow" for one server's tool. `entry` is the server the user was asked about: if it changed since, nothing is saved. */
+    allowMcpTool: serial(async (server, tool, entry) => {
       const st = await read(), list = st.mcp.allow[server] || [];
-      if (st.mcp.names.includes(server) && !list.includes(tool)) st.mcp.allow[server] = [...list, tool];
+      let now = {}; try { now = parseConfig(await keyOf(st.mcp, 'MCP servers')); } catch {} // unreadable: ask again next time
+      if (Object.hasOwn(now, server) && JSON.stringify(now[server]) === JSON.stringify(entry) && !list.includes(tool)) st.mcp.allow[server] = [...list, tool];
       return commit(st);
     }),
     /** The API key of profile `id`, or '' for an unknown profile. */

@@ -5,6 +5,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
+const undici = require('undici');
 const api = require('./api');
 const Lib = require('./lib');
 const makeChats = require('./chats');
@@ -13,7 +14,21 @@ const { makeChatSeal } = require('./seal');
 const Backup = require('./backup');
 const Mcp = require('./mcp');
 const Make = require('./make');
+const { followed } = require('./net');
 const { makeDisk, migrateLegacy } = require('./disk');
+
+// One app at a time: two would overwrite each other's settings and chats. A second launch shows the first one's window. Before anything touches the data folder.
+if (!app.requestSingleInstanceLock()) process.exit(0);
+app.on('second-instance', () => {
+  const [win] = BrowserWindow.getAllWindows();
+  if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+});
+
+const netFetch = followed(fetch);
+// MCP tools may work for longer than fetch's 5 minutes without sending anything: those requests carry `silence` (mcp.js).
+// The undici package, since Node doesn't expose the one behind fetch, and with its own fetch, since an Agent goes with its version's.
+const patient = new undici.Agent({ headersTimeout: Mcp.SILENCE, bodyTimeout: Mcp.SILENCE });
+const mcpFetch = followed((url, { silence, ...opts } = {}) => (silence ? /** @type {any} */ (undici.fetch(url, { ...opts, dispatcher: patient })) : fetch(url, opts)));
 
 // Rich replies (HTML/CSS/JS from the model) run in sandboxed iframes loaded from this scheme. Being a non-local scheme,
 // the documents don't inherit the app's CSP; the `sandbox` header and attribute keep them in an opaque origin with no access to the app.
@@ -68,7 +83,7 @@ ipcMain.handle('profiles:key', (_e, id) => store.key(id));
 ipcMain.handle('search:save', (_e, p) => store.saveSearch(p));
 ipcMain.handle('search:key', () => store.searchKey());
 ipcMain.handle('clipboard:write', (_e, text) => clipboard.writeText(String(text ?? '')));
-ipcMain.handle('models:list', async (_e, profileId) => { const s = await store.load({ profileId }); return api.listModelsDetailed(s.endpoint, s.key); });
+ipcMain.handle('models:list', async (_e, profileId) => { const s = await store.load({ profileId }); return api.listModelsDetailed(s.endpoint, s.key, netFetch); });
 
 const running = new Map(); // request id -> AbortController, so the Stop button can cancel a reply
 ipcMain.handle('chat:abort', (_e, id) => running.get(id)?.abort());
@@ -81,7 +96,7 @@ ipcMain.handle('chat:send', async (e, id, messages, opts) => {
     const sum = opts?.summary, s = await store.load(sum ? { profileId: sum.profileId } : { search: !!opts?.search });
     const { model, extra, search, mcp, files } = api.requestArgs(s, opts);
     const tools = mcp || files ? await Mcp.replyTools(hub, store, { approve: approver(e.sender), onDelta, signal: ctl.signal, readFile, mcp, ...(files && { make: (a) => Make.makeFile(a, loadMake) }) }) : undefined;
-    return await chats.keepFiles(await api.chatStream(s.endpoint, s.key, model, messages, extra, onDelta, undefined, ctl.signal, search, tools));
+    return await chats.keepFiles(await api.chatStream(s.endpoint, s.key, model, messages, extra, onDelta, netFetch, ctl.signal, search, tools));
   } finally { running.delete(id); }
 });
 
@@ -101,7 +116,7 @@ async function expireMade() {
 /** A file attach_file names: an absolute path (or file: URL) on this computer, or an http(s) URL. The user approved it first. */
 async function readFile(ref, signal) {
   const p = ref.path ?? (/^file:/i.test(ref.url) ? fileURLToPath(ref.url) : null);
-  if (p === null) return Mcp.fetchFile(ref.url, fetch, signal);
+  if (p === null) return Mcp.fetchFile(ref.url, netFetch, signal, undefined, ref.redirectedFrom);
   if (!path.isAbsolute(p)) throw new Error('Give the full path, starting from the root.');
   const st = await fs.promises.stat(p);
   if (!st.isFile()) throw new Error("That isn't a file.");
@@ -114,13 +129,17 @@ const win32 = process.platform === 'win32';
 let loginPath = null;
 /** The login shell's PATH, read once: an app started from the desktop menu misses what nvm, ~/.local/bin and the like add. */
 const shellPath = () => (loginPath ??= win32 ? Promise.resolve(process.env.PATH || '') : new Promise((resolve) => {
-  execFile(process.env.SHELL || '/bin/bash', ['-ilc', 'printf "__P__%s__P__" "$PATH"'], { timeout: 5000 }, (_err, out) => {
-    const m = /__P__(.*)__P__/s.exec(String(out || '')); // .bashrc may print things of its own around it
-    resolve([...new Set([m?.[1], process.env.PATH].filter(Boolean).join(path.delimiter).split(path.delimiter))].join(path.delimiter));
-  });
+  let out = '';
+  const found = () => /__P__(.*)__P__/s.exec(out)?.[1]; // .bashrc may print things of its own around it
+  const done = () => resolve([...new Set([found(), process.env.PATH].filter(Boolean).join(path.delimiter).split(path.delimiter))].join(path.delimiter));
+  // SIGKILL: an interactive shell ignores SIGTERM. The callback waits for the output to end, which something .bashrc started can hold open, so it isn't relied on.
+  const shell = execFile(process.env.SHELL || '/bin/bash', ['-ilc', 'printf "__P__%s__P__" "$PATH"'], { timeout: 5000, killSignal: 'SIGKILL' }, done);
+  shell.stdout?.on('data', (d) => { out += d; if (found() !== undefined) done(); });
+  setTimeout(done, 5500);
 }));
-const quoteWin = (a) => (/[\s"&|<>^]/.test(a) ? '"' + a.replace(/"/g, '""') + '"' : a);
+const quoteWin = (a) => (!a || /[\s"&|<>^]/.test(a) ? '"' + a.replace(/"/g, '""') + '"' : a);
 const hub = Mcp.makeHub({
+  fetchFn: mcpFetch,
   spawn: async (command, args, env) => {
     const opts = { env: { ...process.env, PATH: await shellPath(), ...env }, stdio: /** @type {['pipe', 'pipe', 'pipe']} */ (['pipe', 'pipe', 'pipe']), windowsHide: true };
     // shortcut: Windows goes through cmd so npx.cmd and uvx.exe resolve; quoting covers spaces and quotes, revisit if a server's args still break
@@ -173,6 +192,7 @@ let quitting = false;
 app.on('before-quit', (e) => { // stop the servers first; before-quit doesn't wait for promises by itself
   if (quitting) return;
   quitting = true; e.preventDefault();
+  app.releaseSingleInstanceLock(); // starting the app again while the servers stop must open a window
   Promise.race([hub.closeAll(), new Promise((r) => setTimeout(r, 5000))]).finally(() => app.quit());
 });
 

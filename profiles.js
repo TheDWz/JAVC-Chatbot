@@ -27,11 +27,11 @@ const known = (raw) => !!raw && typeof raw === 'object' && !Array.isArray(raw) &
 // Templates are NOT profiles: they only exist as starting points in the New profile dialog.
 function migrate(raw) {
   if (raw && raw.version === 2 && Array.isArray(raw.profiles)) {
-    // an earlier version pre-created the four templates; drop the ones that never got a key
-    const profiles = raw.profiles.filter((p) => !(TEMPLATE_IDS.includes(p.id) && !hasKey(p)));
-    return finishState({ version: 2, activeId: fallbackActive(profiles, raw.activeId), effort: raw.effort || '', profiles }, raw);
+    // an earlier version pre-created the four templates; drop the ones that never got a key, once (`pruned`): later the user may clear a key themselves
+    const profiles = raw.pruned ? raw.profiles : raw.profiles.filter((p) => !(TEMPLATE_IDS.includes(p.id) && !hasKey(p)));
+    return finishState({ version: 2, pruned: true, activeId: fallbackActive(profiles, raw.activeId), effort: raw.effort || '', profiles }, raw);
   }
-  const state = { version: 2, activeId: '', effort: (raw && raw.effort) || '', profiles: [] };
+  const state = { version: 2, pruned: true, activeId: '', effort: (raw && raw.effort) || '', profiles: [] };
   if (raw && raw.endpoint) { // old single-endpoint file becomes one profile
     let host = 'Custom'; try { host = new URL(raw.endpoint).host || host; } catch {}
     const tpl = TEMPLATES.find((t) => norm(t.endpoint) === norm(raw.endpoint));

@@ -8,6 +8,7 @@
 - **Main process (`main.js`)** runs the shared core: `store`, `chats`, `api`, the MCP hub. It owns the keys (decrypted only here, for a request), the files and the network. It registers one `ipcMain.handle` per `window.api` method.
 - **Page** is `index.html` loaded with `win.loadFile`, with `contextIsolation: true` and `nodeIntegration: false`. `preload.js` is the only bridge (`contextBridge.exposeInMainWorld('api', ...)`).
 - **Window:** 900x700, no menu (`win.setMenu(null)`), icon `build/icon.png`. The app quits when the last window closes.
+- **One instance:** `requestSingleInstanceLock` is taken before anything touches the data folder; a second launch exits at once and the first one shows its window. The lock is released when quitting starts, so the app can be opened again while its servers stop.
 
 ## What `main.js` wires up
 
@@ -16,7 +17,7 @@
 - **PDF:** `pdf:extract` runs `pdf-parse` in the main process.
 - **Files:** `file:read` reads an attached file from the chat store (for thumbnails); `file:save` saves one where the user picks, with the save dialog defaulting to Downloads.
 - **Clipboard:** `clipboard:write` exists because the deny-all permission handlers also refuse the page's clipboard write.
-- **MCP:** `makeHub` with a desktop `spawn` (login-shell PATH, own process group on POSIX, `cmd` with quoting on Windows) and token storage through the store; the loopback OAuth catcher `listen`; `approver` for tool approval; `readFile` for `attach_file` (an absolute path, a `file:` URL, or an http(s) URL through `Mcp.fetchFile`); `before-quit` stops the servers first, waiting at most 5 s (see [mcp.md](mcp.md)).
+- **MCP:** `makeHub` with a desktop `spawn` (login-shell PATH, own process group on POSIX, `cmd` with quoting on Windows) and token storage through the store; `mcpFetch`, whose requests with `silence` go through the `undici` package with 30-minute timeouts (Node's own fetch stops at 5 minutes and doesn't let the app change that); the loopback OAuth catcher `listen`; `approver` for tool approval; `readFile` for `attach_file` (an absolute path, a `file:` URL, or an http(s) URL through `Mcp.fetchFile`); `before-quit` stops the servers first, waiting at most 5 s (see [mcp.md](mcp.md)).
 - **Rich replies:** the privileged `chatbot-sandbox` scheme and the `sandbox:create` handler (see [rich-replies.md](rich-replies.md)).
 
 ## Window hardening

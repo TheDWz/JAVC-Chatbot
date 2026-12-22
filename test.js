@@ -238,7 +238,7 @@ test('backup: JSON export round-trips, and import adds new chats and replaces on
   const newer = { id: 'c2', title: 'Other, newer', updated: 99, messages: [] };
   await store.save(newer);
   const r = await Backup.mergeInto(store, read);
-  assert.deepStrictEqual(r, { added: 0, updated: 1, kept: 1, skipped: 0, ids: ['c1'] });
+  assert.deepStrictEqual(r, { added: 0, updated: 1, kept: 1, skipped: 0, ids: ['c1'], filesTooBig: 0 });
   assert.strictEqual((await store.load('c1')).title, 'Trip'); // the export's copy was newer
   assert.strictEqual((await store.load('c2')).title, 'Other, newer'); // this device's copy was newer
   assert.deepStrictEqual((await store.list()).map((c) => c.id), ['c2', 'c1', 'c3']);
@@ -551,6 +551,16 @@ test('profiles: v2 files drop seeded template profiles that never got a key, kee
   assert.strictEqual(st.activeId, 'nanogpt');            // active one was pruned, falls back
   assert.strictEqual(st.effort, 'low');
   assert.strictEqual(profiles.migrate({ version: 2, activeId: 'x', profiles: [seed('openai')] }).activeId, ''); // nothing left
+});
+
+test('store: the keyless template profiles are dropped once; a profile whose key is cleared later stays', async () => {
+  const { dir, file, store } = tmpStore();
+  const seed = (id, extra = {}) => ({ id, name: id, endpoint: 'https://x/' + id, model: '', format: 'auto', meta: false, ...extra });
+  fs.writeFileSync(file, JSON.stringify({ version: 2, activeId: 'openai', profiles: [seed('openai', { keyPlain: 'k' }), seed('venice')] }));
+  assert.deepStrictEqual((await store.get()).profiles.map((p) => p.id), ['openai']);
+  await store.saveProfile({ id: 'openai', endpoint: 'https://x/openai', key: '' });
+  assert.deepStrictEqual((await store.get()).profiles.map((p) => p.id), ['openai']);
+  fs.rmSync(dir, { recursive: true });
 });
 
 test('profiles: upsert creates, updates, sets/keeps/clears keys, and activates', () => {
@@ -868,6 +878,7 @@ test('Lib.splitRich: raw HTML blocks go to the sandbox, inline tags and fenced c
   assert.ok(b[0].html.includes('<script>') && b[1].text.trim() === 'done');
   assert.deepStrictEqual(kinds('```html\n<div>shown as code</div>\n```\n'), ['md']);
   assert.deepStrictEqual(kinds('~~~\n<script>x</script>\n~~~\n\n<div>live</div>'), ['md', 'html']);
+  assert.deepStrictEqual(kinds('```npm i``` installs it.\n\n<div>live</div>'), ['md', 'html']); // inline code at the start of a line opens no fence
   assert.deepStrictEqual(kinds('    <div>indented code</div>'), ['md']);
   assert.deepStrictEqual(kinds('text\n<div>never closed\nmore'), ['md', 'html']); // unclosed: runs to the end
   assert.deepStrictEqual(kinds('<svg width=10><circle r=1 /></svg>\n\ntail'), ['html', 'md']);
@@ -947,7 +958,7 @@ test('Lib.richDoc: the color and scheme can never break out of the page head', a
   assert.match((await Lib.richDoc('x', '#fff', 'light')).doc, /content="light"/);
 });
 
-test('Lib.richDoc: with CSS or JavaScript off, the CSP allows only the page\'s own style and resize script, by hash', async () => {
+test('Lib.richDoc: with CSS or JavaScript off, the CSP allows only the page\'s own style and script, by hash', async () => {
   const hash = (s) => `'sha256-${require('node:crypto').createHash('sha256').update(s).digest('base64')}'`;
   const { doc, csp } = await Lib.richDoc('<p>x</p>', '#fff', 'dark', { css: false, js: false });
   const style = /<style>(.*?)<\/style>/.exec(doc)[1], script = /<script>(.*?)<\/script>/s.exec(doc)[1];
@@ -1220,6 +1231,38 @@ test('web search: streamed tool call runs one Linkup search, then the model answ
   assert.strictEqual(tool.role, 'tool'); assert.strictEqual(tool.tool_call_id, 'c1');
   assert.match(tool.content, /Meteo\nhttps:\/\/m\.example\nSunny, 21C/); assert.ok(!tool.content.includes('pic')); // image results are left out
   assert.ok(deltas.some((d) => d.reasoning.startsWith('Searching the web')));
+});
+
+test('chatStream: a reply cut off at the length limit runs no tool calls and says so, streamed and as JSON', async () => {
+  const at = (sent) => sent.replace('data: [DONE]', 'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] }) + '\n\ndata: [DONE]');
+  const cutCall = at(frames([{ content: 'Let me look' }, { tool_calls: [{ index: 0, id: 'c', function: { name: 'web_search', arguments: '{"query":"par' } }] }]));
+  const hits = [], out = await chatStream('http://x', 'k', 'm', [], {}, () => {}, searchFetch([cutCall], linkupOk([]), [], hits), undefined, { key: 'lk' });
+  assert.deepStrictEqual([out.content, out.error, hits.length], ['Let me look', 'The reply hit the length limit.', 0]);
+  await assert.rejects(chatStream('http://x', 'k', 'm', [], {}, () => {}, sse(at(frames([{ reasoning: 'hmm' }])))), /length limit before any text/);
+  const json = (content) => sse(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'length' }] }), {}, 'application/json');
+  assert.strictEqual((await chatStream('http://x', 'k', 'm', [], {}, () => {}, json('Hal'))).error, 'The reply hit the length limit.');
+  await assert.rejects(chatStream('http://x', 'k', 'm', [], {}, () => {}, json('')), /length limit before any text/);
+});
+
+test('chatStream: text from different tool rounds is kept apart, in the deltas as in the reply', async () => {
+  const chats = [], deltas = [], call = (content) => frames([{ content }, { tool_calls: [{ index: 0, id: 'c', function: { name: 'web_search', arguments: '{"query":"q"}' } }] }]);
+  const replies = [call('Let me check.'), call(''), frames([{ content: 'It is ' }, { content: 'sunny.' }])];
+  const out = await chatStream('http://x', 'k', 'm', [], {}, (d) => deltas.push(d.content), searchFetch(replies, linkupOk([]), chats), undefined, { key: 'lk' });
+  assert.strictEqual(out.content, 'Let me check.\n\nIt is sunny.'); assert.strictEqual(deltas.join(''), out.content);
+  assert.strictEqual(chats[1].messages[0].content, 'Let me check.'); // what the model wrote, for the model
+});
+
+test('chatStream: parallel tool calls without an index, or all with index 0, stay separate; an id repeated or changed mid-call does not split one', async () => {
+  const fn = (name, args) => ({ function: { ...(name && { name }), arguments: args } });
+  const run = async (...pieces) => {
+    const chats = [];
+    await chatStream('http://x', 'k', 'm', [], {}, () => {}, searchFetch([toolFrames(pieces.map((p) => [p])), frames([{ content: 'ok' }])], linkupOk([]), chats), undefined, { key: 'lk' });
+    return chats[1].messages[0].tool_calls.map((c) => c.function.arguments);
+  };
+  const a = '{"query":"a"}', b = '{"query":"b"}', name = 'web_search';
+  assert.deepStrictEqual(await run({ id: '1', ...fn(name, '{"query":') }, { ...fn('', '"a"}') }, { id: '2', ...fn(name, b) }), [a, b]);
+  assert.deepStrictEqual(await run({ index: 0, id: '1', ...fn(name, a) }, { index: 0, id: '2', ...fn(name, b) }), [a, b]);
+  assert.deepStrictEqual(await run({ index: 0, id: '1', ...fn(name, '{"query":') }, { index: 1, id: '2', ...fn(name, '{"query":') }, { index: 0, id: '1', ...fn(name, '"a"}') }, { index: 1, id: 'x', ...fn('', '"b"}') }), [a, b]);
 });
 
 test('web search: without a search key nothing changes (no tools in the request)', async () => {
@@ -1534,6 +1577,7 @@ test('mcp toolNames and resultText: safe unique names; results flattened, marked
   assert.strictEqual(Mcp.resultText({ content: [], structuredContent: { n: 1 } }), '{"n":1}');
   assert.strictEqual(Mcp.resultText({ content: [{ type: 'text', text: 'nope' }], isError: true }), 'Tool error: nope');
   assert.match(Mcp.resultText({ content: [{ type: 'text', text: 'x'.repeat(30000) }] }), /\[cut off after 20000 characters\]$/);
+  assert.match(Mcp.resultText({ content: [{ type: 'text', text: 'x' + '😀'.repeat(15000) }] }), /😀\n\[cut off/u); // no half emoji at the cut
 });
 
 // A tiny MCP server: logs a non-JSON line first, answers in pages, echoes, hangs on "slow" until cancelled, dies on "crash".
@@ -1547,11 +1591,13 @@ function on(m) {
   if (m.method === 'initialize' && process.env.BIG) return process.stdout.write('x'.repeat(33 * 1024 * 1024)); // no line break, ever
   if (m.method === 'initialize') return out({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: process.env.PV || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' } } });
   if (m.method === 'notifications/cancelled') return cancelled.push(m.params.requestId);
+  if (m.method === 'tools/list' && process.env.NO_TOOLS) return out({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Method not found' } });
   if (m.method === 'tools/list') return out({ jsonrpc: '2.0', id: m.id, result: m.params?.cursor
     ? { tools: [{ name: 'slow', inputSchema: { type: 'object' } }, { name: 'crash', inputSchema: { type: 'object' } }] }
     : { tools: [{ name: 'echo', description: 'Echo', inputSchema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', properties: { t: { type: 'string' } } } }], nextCursor: 'p2' } });
   if (m.method === 'tools/call') {
     if (m.params.name === 'echo') return out({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'echo:' + m.params.arguments.t + ' cancelled:' + cancelled.join(',') }] } });
+    if (m.params.name === 'crash' && process.env.HELPER) require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: ['ignore', 'inherit', 'inherit'] }); // outlives us, holding our stdout
     if (m.params.name === 'crash') { process.stderr.write('Traceback: boom\\n'); process.exit(3); }
     return; // slow: never answers
   }
@@ -1702,6 +1748,36 @@ test('chatStream with MCP tools: a failing tool becomes tool text, and Stop duri
   await assert.rejects(chatStream('http://x', 'k', 'm', [], {}, () => {}, searchFetch([call], linkupOk([])), ctl.signal, undefined, hanging), /Stopped/);
 });
 
+test('mcp hub: a server without tools is fine, a crash is noticed while a helper keeps its output open, and closeAll is final', async () => {
+  const hub = Mcp.makeHub({ spawn: nodeSpawn });
+  hub.configure({ none: testServer({ NO_TOOLS: '1' }), ed: testServer({ HELPER: '1' }) });
+  try {
+    assert.deepStrictEqual((await hub.status()).map((s) => [s.name, s.state, s.tools, s.error]), [['none', 'ok', 0, ''], ['ed', 'ok', 3, '']]);
+    const set = await hub.tools(), t0 = Date.now();
+    assert.deepStrictEqual(set.failed, []);
+    await assert.rejects(set.run('mcp__ed__crash', {}), /exit code 3[\s\S]*Traceback: boom/);
+    assert.ok(Date.now() - t0 < 3000, 'noticed before the helper ended');
+  } finally { await hub.closeAll(); }
+  assert.match((await hub.status())[0].error, /closing/); // a reply still running can't start servers again while the app quits
+});
+
+test('mcp hub: a server that ignores SIGTERM is killed even when the wrapper that started it is gone', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
+  const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-')), 'pid');
+  const spawn = (cmd, args, env) => { // as main.js does: its own process group
+    const child = childProcess.spawn(cmd, args, { env: { ...process.env, ...env }, detached: true });
+    child.kill = (sig) => { try { process.kill(-child.pid, sig); return true; } catch { return false; } };
+    return child;
+  };
+  const code = `process.on('SIGTERM', () => {}); setInterval(() => {}, 1e6); require('fs').writeFileSync(${JSON.stringify(pidFile)}, '' + process.pid);` + MCP_SERVER.replace("process.stdin.on('end', () => process.exit(0));", '');
+  const hub = Mcp.makeHub({ spawn });
+  hub.configure({ ed: { type: 'stdio', command: '/bin/sh', args: ['-c', '"$0" -e "$1"; exit 0', process.execPath, code], env: {} } });
+  assert.strictEqual((await hub.status())[0].state, 'ok');
+  const pid = +fs.readFileSync(pidFile, 'utf8');
+  await hub.closeAll(); await new Promise((r) => setTimeout(r, 100));
+  assert.throws(() => process.kill(pid, 0), /ESRCH/);
+  fs.rmSync(path.dirname(pidFile), { recursive: true });
+});
+
 test('mcp settings: off by default, config encrypted and never exposed, bad pastes refused, changed servers lose "Always allow"', async () => {
   const { dir, file, store } = tmpStore();
   assert.deepStrictEqual((await store.get()).mcp, { enabled: false, autoApprove: false, hasConfig: false, servers: [], allow: {} });
@@ -1717,12 +1793,15 @@ test('mcp settings: off by default, config encrypted and never exposed, bad past
   assert.ok(!fs.readFileSync(file, 'utf8').includes('secret-tok'));
   assert.strictEqual(await store.mcpConfig(), cfg);
   assert.deepStrictEqual(Object.keys(await store.mcpServers()), ['ed', 'rh']);
-  await store.allowMcpTool('ed', 'echo'); await store.allowMcpTool('rh', 'quote'); await store.allowMcpTool('ghost', 'x');
+  const was = await store.mcpServers();
+  await store.allowMcpTool('ed', 'echo', was.ed); await store.allowMcpTool('rh', 'quote', was.rh); await store.allowMcpTool('ghost', 'x', undefined);
   assert.deepStrictEqual((await store.get()).mcp.allow, { ed: ['echo'], rh: ['quote'] });
   await assert.rejects(store.saveMcp({ config: '{"mcpServers": {"x": {"type": "sse", "url": "https://x"}}}' }), /SSE/);
   assert.strictEqual(await store.mcpConfig(), cfg); // nothing saved
   v = await store.saveMcp({ config: JSON.stringify({ mcpServers: { ed: { command: 'npx', args: ['other'] }, rh: { url: 'https://x.example/mcp' } } }) });
   assert.deepStrictEqual(v.mcp.allow, { rh: ['quote'] }); // ed now runs something else
+  await store.allowMcpTool('ed', 'echo', was.ed); // answered after the change, for the ed there was before it
+  assert.deepStrictEqual((await store.get()).mcp.allow, { rh: ['quote'] });
   await store.saveMcp({ enabled: false });
   assert.deepStrictEqual(await store.mcpServers(), {});
   v = await store.saveMcp({ config: '' });
@@ -1743,10 +1822,10 @@ test('mcp hub: Stop while a server is still starting ends the wait at once; the 
 
 // A fake Streamable HTTP MCP server, as a fetch: sessions, JSON and event-stream answers, a ping from the server, an expiring session.
 const mcpHttp = (opts = {}) => {
-  const log = [], state = { session: 0, expireNext: false };
+  const log = [], asked = [], state = { session: 0, expireNext: false, gets: 0 };
   const reply = (status, body, headers = {}) => new Response(body, { status, headers });
   const f = async (url, o) => {
-    const h = o.headers || {}; log.push({ method: o.method, headers: h, body: o.body ? JSON.parse(o.body) : null });
+    const h = o.headers || {}; if (o.method !== 'DELETE') asked.push(o); log.push({ method: o.method, headers: h, body: o.body ? JSON.parse(o.body) : null });
     if (opts.auth) return reply(401, 'authentication required', { 'www-authenticate': 'Bearer resource_metadata="https://x.example/.well-known/oauth-protected-resource/mcp"' });
     if (o.method === 'DELETE') return reply(200, '');
     const m = o.body ? JSON.parse(o.body) : {};
@@ -1765,6 +1844,10 @@ const mcpHttp = (opts = {}) => {
     const answer = (id) => `data: ${JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'resumed' }] } })}\n\n`;
     if (opts.drop === 'silent') return sseRes(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 'srv1', method: 'ping' })}\n\n`, true); // closes, nothing to resume from
     if (opts.drop === 'resume' || opts.drop === 'reset') { // a priming event with an id and retry, then the connection closes (or drops); the answer comes on the GET
+      if (o.method === 'GET' && state.gets++ < (opts.polls || 0)) {
+        if (opts.down || (opts.flaky && state.gets === 3)) throw new TypeError('fetch failed');
+        return opts.flaky && state.gets === 6 ? reply(503, 'busy') : sseRes(': still working\n\n', true);
+      }
       if (o.method === 'GET') { state.resumedFrom = h['Last-Event-ID']; return sseRes('id: e2\n' + answer(state.pendingId), true); }
       state.pendingId = m.id;
       if (opts.drop === 'resume') return sseRes('id: e1\nretry: 5\ndata: \n\n', true);
@@ -1778,7 +1861,7 @@ const mcpHttp = (opts = {}) => {
       c.enqueue(enc.encode(`data: {"jsonrpc":"2.0","id":${m.id},\ndata: "result":{"content":[{"type":"text","text":"AAPL ${m.params.arguments.n}"}]}}\n\n`));
     } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  return { f, log, state };
+  return { f, log, asked, state };
 };
 const remote = { rh: { type: 'http', url: 'https://x.example/mcp', headers: { 'X-Key': 'k' } } };
 
@@ -1850,6 +1933,14 @@ test('mcp http: a stream closed before the answer is resumed from its last event
   assert.strictEqual(resume.state.resumedFrom, 'e1');
   const get = resume.log.find((e) => e.method === 'GET');
   assert.strictEqual(get.headers.Accept, 'text/event-stream'); assert.strictEqual(get.headers['Mcp-Session-Id'], 's1');
+  assert.ok(resume.asked.every((o) => o.silence === 1800000)); // a slow tool may be quiet for half an hour
+  // a server that closes the stream every few seconds while it works, and fails a resume now and then, is waited for
+  const polls = mcpHttp({ drop: 'resume', polls: 8, flaky: true }), patient = Mcp.makeHub({ fetchFn: polls.f });
+  patient.configure(remote);
+  assert.strictEqual(await (await patient.tools()).run('mcp__rh__quote', { n: 1 }), 'resumed');
+  const gone = Mcp.makeHub({ fetchFn: mcpHttp({ drop: 'resume', polls: 1e9, down: true }).f });
+  gone.configure(remote);
+  await assert.rejects((await gone.tools()).run('mcp__rh__quote', { n: 1 }), /Couldn't reach x\.example: fetch failed/);
   const silent = Mcp.makeHub({ fetchFn: mcpHttp({ drop: 'silent' }).f });
   silent.configure(remote);
   await assert.rejects((await silent.tools()).run('mcp__rh__quote', { n: 1 }), /closed the stream without answering/);
@@ -1886,6 +1977,7 @@ const oauthWorld = (o = {}) => {
       } else {
         if (o.refreshGate) await o.refreshGate;
         if (o.refreshDown) throw new TypeError('fetch failed');
+        if (o.refreshStatus) return new Response('later', { status: o.refreshStatus });
         if (o.refuseRefresh || b.refresh_token !== 'r' + issued || b.resource !== (o.resource || base + '/mcp')) return json(400, { error: 'invalid_grant' });
       }
       issued++; seen.valid = 'a' + issued;
@@ -1941,6 +2033,13 @@ test('mcp sign-in: an expired or refused token is refreshed once; a refused refr
   await refused.hub.signIn('rh', refused.ways);
   refused.seen.valid = 'revoked'; await refused.hub.reload();
   assert.deepStrictEqual((await refused.hub.status()).map((s) => [s.state, s.signedIn]), [['auth', true]]);
+  for (const refreshStatus of [302, 429, 503]) { // the sign-in server is in trouble: an error to try again, not a lost sign-in
+    const down = oauthWorld({ refreshStatus });
+    await down.hub.signIn('rh', down.ways);
+    down.seen.valid = 'revoked'; await down.hub.reload();
+    assert.deepStrictEqual((await down.hub.status()).map((s) => [s.state, s.signedIn, s.error.includes('HTTP ' + refreshStatus)]), [['error', true, true]]);
+    await down.hub.closeAll();
+  }
   await w.hub.closeAll(); await refused.hub.closeAll();
 });
 
@@ -2070,7 +2169,7 @@ test('mcp attach_file: ids attach without asking; paths and URLs are approved fi
   answer = 'always';
   assert.match(await mcp.call('attach_file', '{"path":"/missing"}'), /Could not attach it: ENOENT/);
   assert.match(await mcp.call('attach_file', '{"url":"https://x.example/a"}'), /^Attached "r\.bin"/);
-  assert.match(await mcp.call('attach_file', '{"path":"/b"}'), /^Attached "r-2\.bin"/); // same name, other file
+  assert.match(await mcp.call('attach_file', '{"id":"","path":"/b"}'), /^Attached "r-2\.bin"/); // same name, other file
   assert.strictEqual(asked.length, 4); assert.deepStrictEqual(saved, []); // every path and URL is asked, even after "always", which is never saved
   assert.match(await mcp.call('attach_file', '{}'), /an "id", a "path" or a "url"/);
   for (let i = 0; i < 20; i++) await mcp.call('mcp__ed__echo', `{"t":"n${i}"}`);
@@ -2082,6 +2181,8 @@ test('mcp attach_file: ids attach without asking; paths and URLs are approved fi
   assert.deepStrictEqual([asked.length, read.length], [n, r]); // full: nothing asked or downloaded
   const big = Mcp.gated({ ...fakeSet(), run: async (n, a, s, keep) => keep({ name: 'huge.bin', mime: 'x/y', data: 'AAAA', size: Mcp.FILE_MAX + 1 }) }, { allowed: () => true, approve: async () => 'once' });
   assert.match(await big.call('mcp__ed__echo', '{}'), /over 50 MB, too large to attach: save it to a file and attach it by path/);
+  const phone = Mcp.gated({ ...fakeSet(), run: async (n, a, s, keep) => keep({ name: 'big.bin', mime: 'x/y', data: 'AAAA', size: 11 * 1024 * 1024 }) }, { allowed: () => true, approve: async () => 'once', maxFile: 10 * 1024 * 1024 });
+  assert.strictEqual(await phone.call('mcp__ed__echo', '{}'), '[file "big.bin" is over 10 MB, the most the phone app can take, too large to attach]'); // no path advice: a phone has none
   assert.ok(!Mcp.gated({ ...fakeSet(), defs: [] }, { allowed: () => true, approve: async () => 'once' }).has('attach_file')); // no MCP tools, no attach_file
 });
 
@@ -2177,6 +2278,11 @@ test('backup: a JSON export carries the attached files, and import saves them ba
   const att = [{ name: 'p.png', ref }], twice = { id: 'c9', updated: 1, messages: [{ role: 'assistant', content: 'x', attachments: att, versions: [{ content: 'w', attachments: att }, { content: 'x', attachments: att }] }] };
   await Backup.mergeInto(spy, { chats: [twice], skipped: 0, files: read.files });
   assert.deepStrictEqual(written, [PNG]); // one file used three times is saved once
+  written.length = 0;
+  const size = Buffer.from(PNG, 'base64').length, small = await Backup.mergeInto(spy, { chats: [twice], skipped: 0, files: read.files }, size - 8);
+  assert.deepStrictEqual([small.added, small.filesTooBig, written], [1, 1, []]); // over a phone's limit: the chat comes in without it
+  await Backup.mergeInto(spy, { chats: [twice], skipped: 0, files: read.files }, size);
+  assert.deepStrictEqual(written, [PNG]);
   for (const d of [dir, fresh.dir]) { fs.rmSync(d, { recursive: true }); fs.rmSync(d + '-set', { recursive: true, force: true }); }
 });
 
@@ -2193,6 +2299,51 @@ test('chat store: a file left from a lost key is written again when the same fil
   fs.rmSync(dir, { recursive: true }); fs.rmSync(dir + '-set', { recursive: true, force: true });
 });
 
+test('redirects: key headers stay with the first origin, and https never becomes http', async () => {
+  const { followed } = require('./net'), http = require('node:http');
+  const seen = [], listen = (fn) => new Promise((ok) => { const s = http.createServer(async (q, r) => { let b = ''; for await (const c of q) b += c; seen.push({ method: q.method, url: q.url, h: q.headers, b }); fn(q, r); }).listen(0, '127.0.0.1', () => ok(s)); });
+  const other = await listen((q, r) => r.end('other')), there = `http://127.0.0.1:${/** @type {any} */ (other.address()).port}`;
+  const first = await listen((q, r) => {
+    const [, status, to] = /^\/(\d+)\/(.*)$/.exec(q.url) || [];
+    if (!status) return r.end('first');
+    r.writeHead(+status, { location: to === 'other' ? there + '/end' : to === 'loop' ? q.url : '/end' }); r.end('moved');
+  });
+  const base = `http://127.0.0.1:${/** @type {any} */ (first.address()).port}`, get = followed(fetch);
+  const headers = { 'X-Api-Key': 'k', Authorization: 'Bearer t', 'Mcp-Session-Id': 's', 'Content-Type': 'application/json', 'anthropic-version': 'v' };
+  const go = async (path, method = 'POST') => { seen.length = 0; const r = await get(base + path, { method, headers, ...(method === 'POST' && { body: '{"a":1}' }) }); return [await r.text(), seen.at(-1)]; };
+  try {
+    let [text, last] = await go('/307/same');
+    assert.deepStrictEqual([text, last.method, last.b, last.h['x-api-key'], last.h.authorization], ['first', 'POST', '{"a":1}', 'k', 'Bearer t']); // the same origin keeps everything
+    [text, last] = await go('/308/other');
+    assert.deepStrictEqual([text, last.method, last.b, last.h['anthropic-version']], ['other', 'POST', '{"a":1}', 'v']);
+    for (const k of ['x-api-key', 'authorization', 'mcp-session-id']) assert.ok(!(k in last.h), k);
+    for (const c of [301, 302, 303]) { [, last] = await go(`/${c}/same`); assert.deepStrictEqual([last.method, last.b, last.h['content-type']], ['GET', '', undefined]); } // as fetch does
+    await assert.rejects(go('/302/loop', 'GET'), /Too many redirects/);
+    assert.strictEqual(seen.length, 21);
+    assert.strictEqual((await get(base + '/307/other', { redirect: 'manual' })).status, 307);
+    const to = (location) => followed(async () => new Response(null, { status: 302, headers: { location } }))('https://a.example/x');
+    await assert.rejects(to('http://a.example/x'), /https to http/);
+    await assert.rejects(to('file:///etc/passwd'), /not http or https/);
+  } finally { first.close(); other.close(); first.closeAllConnections(); other.closeAllConnections(); }
+});
+
+test('attach_file asks again when an approved address redirects to another site', async () => {
+  const asked = [], moves = { 'https://a.example/get/report.pdf': '/files/9', 'https://a.example/files/9': 'https://cdn.example/xyz?sig=1', 'https://a.example/disk': 'file:///etc/passwd' };
+  const net = async (url) => (moves[url] ? new Response(null, { status: 302, headers: { location: moves[url] } }) : new Response('pdf', { headers: { 'content-type': 'application/pdf' } }));
+  let answer = (a) => (a ? 'once' : 'deny');
+  const set = () => Mcp.gated(fakeSet(), { allowed: () => true, approve: async (i) => { asked.push(i.args); return answer(i.args); }, readFile: (ref, signal) => Mcp.fetchFile(ref.url, net, signal, undefined, ref.redirectedFrom) });
+  const ok = set();
+  assert.match(await ok.call('attach_file', '{"url":"https://a.example/get/report.pdf"}'), /Attached "report\.pdf"/); // still named by the address the model gave
+  assert.deepStrictEqual(asked, [{ url: 'https://a.example/get/report.pdf' }, { url: 'https://cdn.example/xyz?sig=1', redirectedFrom: 'https://a.example/get/report.pdf' }]);
+  answer = (a) => (a.redirectedFrom ? 'deny' : 'once');
+  const no = set();
+  assert.strictEqual(await no.call('attach_file', '{"url":"https://a.example/get/report.pdf"}'), Mcp.DECLINED);
+  assert.strictEqual(no.files.length, 0);
+  asked.length = 0;
+  assert.match(await no.call('attach_file', '{"url":"https://a.example/disk"}'), /not http or https/); // never offered: on the desktop a file: address would be read
+  assert.strictEqual(asked.length, 1);
+});
+
 test('mcp fetchFile: http(s) only, named from the URL and typed from the response, and cut off past 50 MB', async () => {
   const resp = (body, headers = {}) => async () => new Response(body, { headers });
   const f = await Mcp.fetchFile('https://x.example/out/My%20Pic', resp('abc', { 'content-type': 'image/png; charset=x' }));
@@ -2201,6 +2352,7 @@ test('mcp fetchFile: http(s) only, named from the URL and typed from the respons
   await assert.rejects(Mcp.fetchFile('https://x.example/a', resp('x', { 'content-length': String(Mcp.FILE_MAX + 1) })), /over 50 MB/);
   const endless = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(8 * 1024 * 1024)); } });
   await assert.rejects(Mcp.fetchFile('https://x.example/a', async () => new Response(endless)), /over 50 MB/);
+  await assert.rejects(Mcp.fetchFile('https://x.example/a', resp('12345'), undefined, 4), /the most the phone app can take/); // the host's own limit
   await assert.rejects(Mcp.fetchFile('https://x.example/a', async () => new Response('no', { status: 404 })), /HTTP 404/);
 });
 
@@ -2285,6 +2437,51 @@ test('makeFile: pdf from Markdown, pptx slides and notes, csv, md and txt', asyn
   assert.deepStrictEqual([md.name, md.mime, bytesOf(md).toString(), md.source], ['notes.md', 'text/markdown', '# hé', '# hé']);
   const long = await Make.makeFile({ name: 't', format: 'txt', content: 'x'.repeat(Make.SOURCE_MAX + 10) }, makeLoad);
   assert.strictEqual(long.size, Make.SOURCE_MAX + 10); assert.ok(long.source.length < Make.SOURCE_MAX + 100 && long.source.endsWith('the file has it all]'));
+});
+
+test('makeFile: xlsx formulas Excel can read: newer functions prefixed, sheet names as renamed, and text that only starts with = stays text', async () => {
+  const cells = async (sheets, k = 1) => {
+    const zip = await JSZip.loadAsync(bytesOf(await Make.makeFile({ name: 'x', format: 'xlsx', sheets }, makeLoad)));
+    const names = [...(await zip.file('xl/workbook.xml').async('string')).matchAll(/<sheet name="([^"]*)"/g)].map((m) => m[1]);
+    const xml = await zip.file(`xl/worksheets/sheet${k}.xml`).async('string');
+    return { names, f: [...xml.matchAll(/<f>(.*?)<\/f>/g)].map((m) => m[1].replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&amp;/g, '&')), texts: (xml.match(/inlineStr/g) || []).length };
+  };
+  const good = ['=SUM(A1:B2)', '=textjoin(", IFS(",TRUE,SORT(A1:A3))', '=_xlfn.CONCAT(A1,"b")', '=IF(A1 > 2, "x y", -3%)', '=A1&" = "&B1', '=\'It\'\'s\'!A1+{1,2;3,4}', '=Übersicht!$A$1', '=+A1', '=STDEV.S(A:A)/COUNTIFS(A:A,">0")'];
+  assert.deepStrictEqual(await cells([{ rows: good.map((v) => [v]) }]), { names: ['Sheet1'], texts: 0, f: ['SUM(A1:B2)', '_xlfn.TEXTJOIN(", IFS(",TRUE,_xlfn._xlws.SORT(A1:A3))', '_xlfn.CONCAT(A1,"b")',
+    'IF(A1 > 2, "x y", -3%)', 'A1&" = "&B1', "'It''s'!A1+{1,2;3,4}", 'Übersicht!$A$1', '+A1', '_xlfn.STDEV.S(A:A)/COUNTIFS(A:A,">0")'] });
+  const text = ['=== Totals ===', '= 5 apples', '=>', '=SUM(A1', '=SUM(A1;B1)', '="open', '=A1 and more', '=Total:', '==='];
+  assert.deepStrictEqual(await cells([{ rows: text.map((v) => [v]) }]), { names: ['Sheet1'], texts: text.length, f: [] });
+  const refs = await cells([{ name: 'Q1/Q2', rows: [['a']] }, { name: "'Sales'", rows: [['a']] }, { name: 'History', rows: [['a']] }, { name: 'Q1:Q2', rows: [['a']] },
+    { name: 'Sum', rows: [["='Q1/Q2'!A1+'q1:q2'!A1"], ["='''Sales'''!A1+Sales!A1"], ['=SUM(History!A1:A2)&"History!"'], ['=Sum!A1']] }], 5);
+  assert.deepStrictEqual(refs.names, ['Q1 Q2', 'Sales', 'History 2', 'Q1 Q2 2', 'Sum']);
+  assert.deepStrictEqual(refs.f, ["'Q1 Q2'!A1+'Q1 Q2 2'!A1", "'Sales'!A1+Sales!A1", "SUM('History 2'!A1:A2)&\"History!\"", "'Sum'!A1"]);
+  await assert.rejects(cells([{ rows: [['a'], ['y'.repeat(32768)]] }]), /Sheet 1, cell A2: a cell can hold at most 32767 characters/);
+});
+
+test('makeFile: pdf text has its entities and HTML turned into plain text, and wide tables stay on the page', async () => {
+  const { PDFParse } = require('pdf-parse');
+  const pdf = async (content) => {
+    const parser = new PDFParse({ data: new Uint8Array(bytesOf(await Make.makeFile({ name: 'r', format: 'pdf', content }, makeLoad))) });
+    try {
+      const doc = await (/** @type {any} */ (parser)).load(), page = await doc.getPage(1), items = (await page.getTextContent()).items;
+      return { text: items.map((i) => i.str + (i.hasEOL ? '\n' : '')).join(''), right: Math.max(...items.map((i) => i.transform[4] + i.width)) };
+    } finally { await parser.destroy(); }
+  };
+  const { text } = await pdf('# Tom &amp; Jerry\n\nA<br>B H<sub>2</sub>O &#8364;5 `&lt;` &bogus; <!-- c -->\n\n<div>\n<h1>Mid</h1>\n<p>Hello &gt; bye</p>\n</div>');
+  assert.match(text, /Tom & Jerry/); assert.match(text, /A\s*\n\s*B H\s*2\s*O €5/); assert.match(text, /&lt;/); assert.match(text, /&bogus;/);
+  assert.match(text, /Mid\s*\n\s*Hello > bye/); assert.doesNotMatch(text, /<|br>|-->/);
+  const table = (n, cell) => `|${Array(n).fill('Header').join('|')}|\n|${Array(n).fill('---').join('|')}|\n|${Array(n).fill(cell).join('|')}|`;
+  for (const t of [table(13, '$12,500'), table(12, 'Internationalization'), table(2, 'x'.repeat(200)), table(20, '**bold** word')]) assert.ok((await pdf(t)).right <= 546, t.slice(0, 40)); // A4 is 595 wide, with 50 of margin
+});
+
+test('makeFile: a pptx slide with too many bullets continues on the next, and control characters are left out', async () => {
+  const f = await Make.makeFile({ name: 'd', format: 'pptx', title: 'T\u000bx', slides: [
+    { title: 'Long', bullets: Array.from({ length: 30 }, (_, i) => `Point ${i + 1}: an ordinary sentence of the sort a model writes when it is asked for some more detail.`), notes: 'n\u0001ote' }, { title: 'Short', bullets: ['a'] }] }, makeLoad);
+  const zip = await JSZip.loadAsync(bytesOf(f)), slides = await Promise.all([1, 2, 3, 4, 5].map((i) => zip.file(`ppt/slides/slide${i}.xml`)?.async('string') ?? ''));
+  assert.deepStrictEqual(slides.map((s) => /<a:t>([^<]*)/.exec(s)?.[1]), ['Tx', 'Long', 'Long (2)', 'Long (3)', 'Short']);
+  assert.strictEqual(slides.join('').match(/Point \d+:/g)?.length, 30);
+  // eslint-disable-next-line no-control-regex
+  for (const n of Object.keys(zip.files).filter((x) => x.endsWith('.xml'))) assert.doesNotMatch(await zip.file(n).async('string'), /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/, n);
 });
 
 test('makeFile: bad arguments are refused with a message for the model', async () => {
@@ -2455,6 +2652,7 @@ test('previews: the kind each file gets, CSV rows, and PDF pages drawn with pdf-
     kind('e.md', 'text/markdown'), kind('f.txt', 'text/plain'), kind('g', 'application/json'), kind('h.py', 'text/x-python'), kind('i.png', 'image/png'), kind('j.zip', 'application/zip')],
   ['pdf', 'pdf', 'xlsx', 'pptx', 'csv', 'md', 'text', 'text', 'text', null, null]);
   assert.deepStrictEqual(Lib.csvRows('a,"b, c"\r\n"say ""hi""",2,\n"two\nlines",x'), { rows: [['a', 'b, c'], ['say "hi"', '2', ''], ['two\nlines', 'x']], more: false });
+  assert.deepStrictEqual(Lib.csvRows('55" screen,2\n5\'10","a, b", "c, d"').rows, [['55" screen', '2'], ['5\'10"', 'a, b', ' c, d']]); // a quote inside a cell is only a character
   assert.deepStrictEqual(Lib.csvRows('a\nb\nc\n', 2), { rows: [['a'], ['b']], more: true });
   assert.deepStrictEqual(Lib.csvRows('a\nb\n', 2), { rows: [['a'], ['b']], more: false });
   const pdf = await Make.makeFile({ name: 'long', format: 'pdf', content: Array.from({ length: 120 }, (_, i) => `Paragraph ${i + 1}.`).join('\n\n') }, makeLoad);
@@ -2500,7 +2698,7 @@ test('mcp settings: add and remove one server (the /mcp commands) keep the other
   const { store } = tmpStore(), names = async () => Object.keys(await store.mcpServers());
   const blender = { command: 'uvx', args: ['blender-mcp'], env: {} }, remote = { type: 'http', url: 'https://x.example/mcp', headers: {} };
   await store.saveMcp({ add: { name: 'b', entry: blender }, enabled: true });
-  await store.allowMcpTool('b', 'run'); await store.saveMcpTokens('b', { access_token: 't' });
+  await store.allowMcpTool('b', 'run', (await store.mcpServers()).b); await store.saveMcpTokens('b', { access_token: 't' });
   await Promise.all([store.saveMcp({ add: { name: 'r', entry: remote } }), store.saveMcp({ add: { name: '__proto__', entry: remote } })]); // two at once: neither is lost
   assert.deepStrictEqual(await names(), ['b', 'r', '__proto__']);
   assert.deepStrictEqual((await store.get()).mcp.allow, { b: ['run'] }); assert.ok(await store.mcpTokens('b'));
