@@ -497,7 +497,7 @@ async function xlsxPreview(read) {
         if (i >= PREVIEW.cols) { wide = true; continue; }
         const t = c.getAttribute('t'), v = tags(c, 'v')[0]?.textContent, f = tags(c, 'f')[0]?.textContent;
         let val = t === 'inlineStr' ? runsOf(c) : t === 's' ? strings[+v] ?? '' : t === 'b' ? (v === '1' ? 'TRUE' : 'FALSE') : v ?? '';
-        if (v === undefined && f) val = '=' + f; // no saved result: Excel works it out on opening
+        if (v === undefined && f) val = '=' + f.replace(/_xlfn\.(_xlws\.)?/g, ''); // no saved result: Excel works it out on opening. Newer functions have a prefix in the file (make.js) that Excel doesn't show
         cells[i] = val;
       }
       rows[at] = Array.from(cells, (x) => x ?? '');

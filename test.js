@@ -2430,6 +2430,51 @@ test('makeFile: pdf from Markdown, pptx slides and notes, csv, md and txt', asyn
   assert.strictEqual(long.size, Make.SOURCE_MAX + 10); assert.ok(long.source.length < Make.SOURCE_MAX + 100 && long.source.endsWith('the file has it all]'));
 });
 
+test('makeFile: xlsx formulas Excel can read: newer functions prefixed, sheet names as renamed, and text that only starts with = stays text', async () => {
+  const cells = async (sheets, k = 1) => {
+    const zip = await JSZip.loadAsync(bytesOf(await Make.makeFile({ name: 'x', format: 'xlsx', sheets }, makeLoad)));
+    const names = [...(await zip.file('xl/workbook.xml').async('string')).matchAll(/<sheet name="([^"]*)"/g)].map((m) => m[1]);
+    const xml = await zip.file(`xl/worksheets/sheet${k}.xml`).async('string');
+    return { names, f: [...xml.matchAll(/<f>(.*?)<\/f>/g)].map((m) => m[1].replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&amp;/g, '&')), texts: (xml.match(/inlineStr/g) || []).length };
+  };
+  const good = ['=SUM(A1:B2)', '=textjoin(", IFS(",TRUE,SORT(A1:A3))', '=_xlfn.CONCAT(A1,"b")', '=IF(A1 > 2, "x y", -3%)', '=A1&" = "&B1', '=\'It\'\'s\'!A1+{1,2;3,4}', '=Übersicht!$A$1', '=+A1', '=STDEV.S(A:A)/COUNTIFS(A:A,">0")'];
+  assert.deepStrictEqual(await cells([{ rows: good.map((v) => [v]) }]), { names: ['Sheet1'], texts: 0, f: ['SUM(A1:B2)', '_xlfn.TEXTJOIN(", IFS(",TRUE,_xlfn._xlws.SORT(A1:A3))', '_xlfn.CONCAT(A1,"b")',
+    'IF(A1 > 2, "x y", -3%)', 'A1&" = "&B1', "'It''s'!A1+{1,2;3,4}", 'Übersicht!$A$1', '+A1', '_xlfn.STDEV.S(A:A)/COUNTIFS(A:A,">0")'] });
+  const text = ['=== Totals ===', '= 5 apples', '=>', '=SUM(A1', '=SUM(A1;B1)', '="open', '=A1 and more', '=Total:', '==='];
+  assert.deepStrictEqual(await cells([{ rows: text.map((v) => [v]) }]), { names: ['Sheet1'], texts: text.length, f: [] });
+  const refs = await cells([{ name: 'Q1/Q2', rows: [['a']] }, { name: "'Sales'", rows: [['a']] }, { name: 'History', rows: [['a']] }, { name: 'Q1:Q2', rows: [['a']] },
+    { name: 'Sum', rows: [["='Q1/Q2'!A1+'q1:q2'!A1"], ["='''Sales'''!A1+Sales!A1"], ['=SUM(History!A1:A2)&"History!"'], ['=Sum!A1']] }], 5);
+  assert.deepStrictEqual(refs.names, ['Q1 Q2', 'Sales', 'History 2', 'Q1 Q2 2', 'Sum']);
+  assert.deepStrictEqual(refs.f, ["'Q1 Q2'!A1+'Q1 Q2 2'!A1", "'Sales'!A1+Sales!A1", "SUM('History 2'!A1:A2)&\"History!\"", "'Sum'!A1"]);
+  await assert.rejects(cells([{ rows: [['a'], ['y'.repeat(32768)]] }]), /Sheet 1, cell A2: a cell can hold at most 32767 characters/);
+});
+
+test('makeFile: pdf text has its entities and HTML turned into plain text, and wide tables stay on the page', async () => {
+  const { PDFParse } = require('pdf-parse');
+  const pdf = async (content) => {
+    const parser = new PDFParse({ data: new Uint8Array(bytesOf(await Make.makeFile({ name: 'r', format: 'pdf', content }, makeLoad))) });
+    try {
+      const doc = await (/** @type {any} */ (parser)).load(), page = await doc.getPage(1), items = (await page.getTextContent()).items;
+      return { text: items.map((i) => i.str + (i.hasEOL ? '\n' : '')).join(''), right: Math.max(...items.map((i) => i.transform[4] + i.width)) };
+    } finally { await parser.destroy(); }
+  };
+  const { text } = await pdf('# Tom &amp; Jerry\n\nA<br>B H<sub>2</sub>O &#8364;5 `&lt;` &bogus; <!-- c -->\n\n<div>\n<h1>Mid</h1>\n<p>Hello &gt; bye</p>\n</div>');
+  assert.match(text, /Tom & Jerry/); assert.match(text, /A\s*\n\s*B H\s*2\s*O €5/); assert.match(text, /&lt;/); assert.match(text, /&bogus;/);
+  assert.match(text, /Mid\s*\n\s*Hello > bye/); assert.doesNotMatch(text, /<|br>|-->/);
+  const table = (n, cell) => `|${Array(n).fill('Header').join('|')}|\n|${Array(n).fill('---').join('|')}|\n|${Array(n).fill(cell).join('|')}|`;
+  for (const t of [table(13, '$12,500'), table(12, 'Internationalization'), table(2, 'x'.repeat(200)), table(20, '**bold** word')]) assert.ok((await pdf(t)).right <= 546, t.slice(0, 40)); // A4 is 595 wide, with 50 of margin
+});
+
+test('makeFile: a pptx slide with too many bullets continues on the next, and control characters are left out', async () => {
+  const f = await Make.makeFile({ name: 'd', format: 'pptx', title: 'T\u000bx', slides: [
+    { title: 'Long', bullets: Array.from({ length: 30 }, (_, i) => `Point ${i + 1}: an ordinary sentence of the sort a model writes when it is asked for some more detail.`), notes: 'n\u0001ote' }, { title: 'Short', bullets: ['a'] }] }, makeLoad);
+  const zip = await JSZip.loadAsync(bytesOf(f)), slides = await Promise.all([1, 2, 3, 4, 5].map((i) => zip.file(`ppt/slides/slide${i}.xml`)?.async('string') ?? ''));
+  assert.deepStrictEqual(slides.map((s) => /<a:t>([^<]*)/.exec(s)?.[1]), ['Tx', 'Long', 'Long (2)', 'Long (3)', 'Short']);
+  assert.strictEqual(slides.join('').match(/Point \d+:/g)?.length, 30);
+  // eslint-disable-next-line no-control-regex
+  for (const n of Object.keys(zip.files).filter((x) => x.endsWith('.xml'))) assert.doesNotMatch(await zip.file(n).async('string'), /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/, n);
+});
+
 test('makeFile: bad arguments are refused with a message for the model', async () => {
   const no = (args, re) => assert.rejects(Make.makeFile(args, makeLoad), re);
   await no({ name: 'x', format: 'docx', content: 'a' }, /"format" must be one of/);
