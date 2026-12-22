@@ -12,6 +12,7 @@ import android.security.keystore.KeyProperties;
 import android.text.TextUtils;
 import android.util.Base64;
 import android.webkit.WebResourceResponse;
+import android.widget.Toast;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -192,6 +193,16 @@ public class JavcPlugin extends Plugin {
         call.resolve();
     }
 
+    /** The page is gone, and nothing can use the answers: stop every request. */
+    @Override
+    protected void handleOnDestroy() {
+        synchronized (active) {
+            stopped.addAll(active);
+        }
+        for (HttpURLConnection conn : requests.values()) http.execute(conn::disconnect);
+        http.shutdown(); // a file still being saved finishes
+    }
+
     /** Sends one "http" event for request `id`: data (base64), end, or error (with a message). */
     private void emit(String id, String type, String value) {
         JSObject ev = new JSObject();
@@ -296,12 +307,16 @@ public class JavcPlugin extends Plugin {
     private static final String KEY_ALIAS = "javc-api-keys";
     private static final int IV_BYTES = 12;
 
-    /** The app's AES key in the Android Keystore, created on first use. */
-    private SecretKey secretKey() throws Exception {
+    /**
+     * The app's AES key in the Android Keystore. With `create` it's made on first use, but never while saved data needs the old
+     * one: the Keystore also reports a key as missing when it only fails for a moment, and a new key would replace it for good.
+     */
+    private SecretKey secretKey(boolean create) throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         KeyStore.Entry e = ks.getEntry(KEY_ALIAS, null);
         if (e instanceof KeyStore.SecretKeyEntry) return ((KeyStore.SecretKeyEntry) e).getSecretKey();
+        if (!create || hasEncrypted("settings.json") || hasEncrypted("chatkey.json")) throw new IOException("Android's keystore didn't return this app's key");
         KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         g.init(
             new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
@@ -313,10 +328,16 @@ public class JavcPlugin extends Plugin {
         return g.generateKey();
     }
 
+    /** Whether a settings file holds something encrypted with the Keystore key (a `keyEnc` field, see store.js and seal.js). */
+    private boolean hasEncrypted(String name) throws IOException {
+        File f = fileAt(name);
+        return f.isFile() && new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).matches("(?s).*\"keyEnc\"\\s*:\\s*\"[^\"].*");
+    }
+
     /** Encrypts `text` with a fresh IV; returns base64(iv | ciphertext). */
     private String encryptText(String text) throws Exception {
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-        c.init(Cipher.ENCRYPT_MODE, secretKey());
+        c.init(Cipher.ENCRYPT_MODE, secretKey(true));
         byte[] iv = c.getIV(), ct = c.doFinal(text.getBytes(StandardCharsets.UTF_8));
         if (iv.length != IV_BYTES) throw new IllegalStateException("Unexpected IV length");
         byte[] out = new byte[iv.length + ct.length];
@@ -330,7 +351,7 @@ public class JavcPlugin extends Plugin {
         byte[] all = Base64.decode(data, Base64.NO_WRAP);
         if (all.length <= IV_BYTES) throw new IllegalArgumentException("Not an encrypted key");
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-        c.init(Cipher.DECRYPT_MODE, secretKey(), new GCMParameterSpec(128, all, 0, IV_BYTES));
+        c.init(Cipher.DECRYPT_MODE, secretKey(false), new GCMParameterSpec(128, all, 0, IV_BYTES));
         return new String(c.doFinal(all, IV_BYTES, all.length - IV_BYTES), StandardCharsets.UTF_8);
     }
 
@@ -445,8 +466,8 @@ public class JavcPlugin extends Plugin {
             return;
         }
         byte[] bytes;
-        try { bytes = Base64.decode(data, Base64.DEFAULT); } catch (IllegalArgumentException e) {
-            call.reject("Invalid file");
+        try { bytes = Base64.decode(data, Base64.DEFAULT); } catch (IllegalArgumentException | OutOfMemoryError e) {
+            call.reject(e instanceof OutOfMemoryError ? "Not enough memory to show this file on this phone" : "Invalid file");
             return;
         }
         Held f = new Held(mime.matches("[\\w.+-]+/[\\w.+-]+") ? mime : "application/octet-stream", bytes);
@@ -489,6 +510,8 @@ public class JavcPlugin extends Plugin {
 
     // ---- Clipboard ----
 
+    private final Map<String, String> saving = new ConcurrentHashMap<>(); // the data of a saveFile call whose save screen is open, by callback id
+
     /**
      * Saves {data} (text, or bytes as base64 when {base64} is true) to a file the user picks with the system's save screen,
      * suggesting {name} with type {mime}. Resolves {saved: false} if they cancel. Used for chat exports and attached files.
@@ -499,14 +522,22 @@ public class JavcPlugin extends Plugin {
             .addCategory(Intent.CATEGORY_OPENABLE)
             .setType(call.getString("mime", "application/octet-stream"))
             .putExtra(Intent.EXTRA_TITLE, call.getString("name", "export"));
-        startActivityForResult(call, intent, "saveFileDone");
+        // Capacitor puts an open call's options in the activity's saved state, where more than about 100 KB crashes the app
+        saving.put(call.getCallbackId(), call.getString("data", ""));
+        call.getData().remove("data");
+        try {
+            startActivityForResult(call, intent, "saveFileDone");
+        } catch (ActivityNotFoundException e) {
+            saving.remove(call.getCallbackId());
+            call.reject("There's no app to save files with");
+        }
     }
 
     @ActivityCallback
     private void saveFileDone(PluginCall call, ActivityResult result) {
         if (call == null) return;
         Uri uri = result.getResultCode() == Activity.RESULT_OK && result.getData() != null ? result.getData().getData() : null;
-        String data = call.getString("data", "");
+        String data = saving.remove(call.getCallbackId());
         boolean base64 = Boolean.TRUE.equals(call.getBoolean("base64", false));
         getBridge().releaseCall(call); // Capacitor keeps a call saved for an activity; drop it so the export text isn't held
         if (uri == null) {
@@ -515,18 +546,35 @@ public class JavcPlugin extends Plugin {
             call.resolve(r);
             return;
         }
+        if (data == null) { // Android closed the app behind the save screen, and the data and the page that asked went with it
+            Toast.makeText(getContext(), "Not saved: Android closed the app in the meantime. Try again.", Toast.LENGTH_LONG).show();
+            return;
+        }
         http.execute(() -> { // off the main thread: an export with images can be many megabytes
-            try (OutputStream out = getContext().getContentResolver().openOutputStream(uri, "w")) { // a new document starts empty; some providers (Drive) refuse "wt"
-                if (out == null) throw new IOException("Could not open the file");
+            try (OutputStream out = openEmpty(uri)) {
                 out.write(base64 ? Base64.decode(data, Base64.DEFAULT) : data.getBytes(StandardCharsets.UTF_8));
-            } catch (Exception e) { // includes an error from close(), which is when some providers write the file
-                call.reject(message(e));
+            } catch (Exception | OutOfMemoryError e) { // includes an error from close(), which is when some providers write the file
+                call.reject(e instanceof OutOfMemoryError ? "Not enough memory to save this file on this phone" : message(e));
                 return;
             }
             JSObject r = new JSObject();
             r.put("saved", true);
             call.resolve(r);
         });
+    }
+
+    /** Opens a document for writing with nothing left of what it held: the user may have picked an existing, longer file. */
+    private OutputStream openEmpty(Uri uri) throws IOException {
+        try {
+            OutputStream out = getContext().getContentResolver().openOutputStream(uri, "wt");
+            if (out != null) return out;
+        } catch (Exception e) {} // some providers (Drive) refuse "wt"
+        OutputStream out = getContext().getContentResolver().openOutputStream(uri, "w"); // since Android 10 this alone may keep the old end
+        if (out == null) throw new IOException("Could not open the file");
+        try {
+            if (out instanceof FileOutputStream) ((FileOutputStream) out).getChannel().truncate(0);
+        } catch (IOException e) {} // a pipe to the provider, which has nothing to cut
+        return out;
     }
 
     /** Copies {text} to the clipboard. */

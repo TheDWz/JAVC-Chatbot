@@ -16,6 +16,7 @@ import androidx.webkit.WebViewFeature;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
+import java.net.CookieHandler;
 
 public class MainActivity extends BridgeActivity {
 
@@ -41,6 +42,11 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         super.load();
+
+        // Capacitor's cookie plugin gives every frame, model-written pages included, a way to set cookies for any site, and adds the web
+        // view's cookies to the app's own requests. The app uses neither, and the desktop has none of it.
+        bridge.getWebView().removeJavascriptInterface("CapacitorCookiesAndroidInterface");
+        CookieHandler.setDefault(null);
 
         // Rich replies are served from their own host with a sandbox CSP, like the desktop's chatbot-sandbox: scheme.
         bridge.setWebViewClient(
